@@ -147,10 +147,9 @@ def main():
         backend = "eager" if Path(prof_dir).name.startswith("prof_eager_") else "inductor"
         report["profiles"][backend] = profile_evidence(prof_dir)
         # One untimed call obtains output values from this exact compiled callable.
-        with torch.no_grad():
-            value = forward(*values)
-            torch.npu.synchronize()
-            outputs[backend] = tuple(item.detach().cpu() for item in value) if isinstance(value, tuple) else value.cpu()
+        value = forward(*values)
+        torch.npu.synchronize()
+        outputs[backend] = tuple(item.detach().cpu() for item in value) if isinstance(value, tuple) else value.cpu()
         return result
 
     def compare(tag, forward, values, dtype, shape, rnumel=None):
