@@ -15,6 +15,18 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
+<article class="tl-feature tl-card-accent-blue" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Welford</span>
+  <span class="tl-badge">CUDA</span>
+</div>
+
+### [RTX 4090 大规约 Norm 的 Welford 路径与性能](codegen/welford-large-reduction-cuda-performance.html)
+
+记录 12 项实测、精度和计时核验，按实际 kernel 拆分解释默认 Welford 与 eager 的差距。
+</article>
+
 <article class="tl-feature tl-card-accent-rose" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>

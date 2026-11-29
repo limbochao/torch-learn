@@ -3,6 +3,9 @@
 本目录保留原始 NPU 脚本，并提供同样 12 个固定场景的 CUDA 测试和 NPU 结果核验入口。
 这里关注的 12 个固定场景均为连续 FP32 输入，`R > 4096`，只测试 forward。
 
+[RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
+记录 12 项性能、精度、实际 kernel 与计时核验结果。
+
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
