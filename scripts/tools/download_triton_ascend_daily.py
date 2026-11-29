@@ -17,6 +17,7 @@
 * ``--timeout``：单次请求超时秒数，默认 30，这是隐藏的调试配置。
 
 daily 以 16 个线程 HEAD 探测公开目录占位对象，复用各线程的 HTTPS 连接，完成一个立即补充一个。
+探测和下载共享本次运行中的 DNS 解析结果，避免服务端关闭连接后反复并发解析同一域名。
 时间窗口只是启发式顺序，未命中仍会完整遍历。仅探测可读对象，不需要列目录权限。
 兼容 manylinux_2_27 + manylinux_2_34/2_28，以及带或不带 +dev 时间戳的版本名。
 公开 nightly 索引是独立来源。HTTPS 与 torch_npu 脚本一致，不校验证书。仅下载，不安装。
@@ -59,7 +60,48 @@ LOOKBACK_DAYS = 7
 BUILD_TIME_WINDOWS = (("22:04:01", 60), ("22:33:37", 60), ("18:21:03", 60))
 
 
+class CachedConnector:
+    """Resolve each connection target once, including proxies, across all workers."""
+
+    def __init__(self) -> None:
+        self._addresses: dict[tuple[str, int], list[tuple]] = {}
+        self._lock = Lock()
+
+    def connect(self, address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+        with self._lock:
+            addresses = self._addresses.get(address)
+            if addresses is None:
+                addresses = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+                self._addresses[address] = addresses
+        last_error = None
+        for family, socktype, proto, _, sockaddr in addresses:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as error:
+                if sock is not None:
+                    sock.close()
+                last_error = error
+        # Let the next attempt refresh stale addresses, without evicting a newer lookup.
+        with self._lock:
+            if self._addresses.get(address) is addresses:
+                del self._addresses[address]
+        if last_error is not None:
+            raise last_error
+        raise OSError("getaddrinfo returns an empty list")
+
+
 class ProbeHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, connector: CachedConnector, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = connector.connect
+
     def connect(self) -> None:
         http.client.HTTPConnection.connect(self)
         hostname = self._tunnel_host or self.host
@@ -68,15 +110,21 @@ class ProbeHTTPSConnection(http.client.HTTPSConnection):
         self.sock.do_handshake()
 
 
-class KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
-    """HEAD-only handler; urllib's proxy, authentication and redirect handlers remain in use."""
-
-    def __init__(self, context) -> None:
+class CachedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context, connector: CachedConnector) -> None:
         super().__init__(context=context)
-        self.connections: dict[tuple[str, str | None], http.client.HTTPSConnection] = {}
+        self.connector = connector
 
     def https_open(self, req):
-        return self.do_open(ProbeHTTPSConnection, req, context=self._context)
+        return self.do_open(ProbeHTTPSConnection, req, context=self._context, connector=self.connector)
+
+
+class KeepAliveHTTPSHandler(CachedHTTPSHandler):
+    """HEAD-only handler; urllib's proxy, authentication and redirect handlers remain in use."""
+
+    def __init__(self, context, connector: CachedConnector) -> None:
+        super().__init__(context, connector)
+        self.connections: dict[tuple[str, str | None], http.client.HTTPSConnection] = {}
 
     def do_open(self, http_class, req, **http_conn_args):
         key = (req.host, req._tunnel_host)
@@ -121,6 +169,8 @@ class DailyClient(ObsClient):
     def __init__(self, timeout: float = 30.0) -> None:
         super().__init__(timeout)
         self.endpoint = OBS_ENDPOINT
+        self._connector = CachedConnector()
+        self._opener = urllib.request.build_opener(CachedHTTPSHandler(self.ssl_context, self._connector))
         self._head_local = local()
         self._head_handlers: list[KeepAliveHTTPSHandler] = []
         self._head_lock = Lock()
@@ -148,12 +198,12 @@ class DailyClient(ObsClient):
         try:
             if method == "HEAD":
                 if not hasattr(self._head_local, "opener"):
-                    handler = KeepAliveHTTPSHandler(self.ssl_context)
+                    handler = KeepAliveHTTPSHandler(self.ssl_context, self._connector)
                     self._head_local.opener = urllib.request.build_opener(handler)
                     with self._head_lock:
                         self._head_handlers.append(handler)
                 return self._head_local.opener.open(request, timeout=self.timeout)
-            return urllib.request.urlopen(request, timeout=self.timeout, context=self.ssl_context)
+            return self._opener.open(request, timeout=self.timeout)
         except urllib.error.HTTPError as error:
             raise BuildError(f"request failed with HTTP {error.code}: {url}") from error
         except urllib.error.URLError as error:
