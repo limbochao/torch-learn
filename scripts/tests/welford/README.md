@@ -1,0 +1,74 @@
+# 大规约 Norm 性能用例
+
+本目录保留原始 NPU 脚本，并提供同样 12 个固定场景的 CUDA 测试和 NPU 结果核验入口。
+这里关注的 12 个固定场景均为连续 FP32 输入，`R > 4096`，只测试 forward。
+
+| 文件 | 用途 |
+| --- | --- |
+| `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
+| `test_welford_norm_perf_cuda.py` | 12 个固定场景的 CUDA 版本，复用 `scripts/tools/cuda_profiler.py` |
+| `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
+
+两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
+仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
+
+## CUDA
+
+需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。先选择空闲 GPU，
+再从仓库根目录串行执行：
+
+```bash
+python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py
+```
+
+仅执行全规约：
+
+```bash
+python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k full_reduction
+```
+
+默认输出位于系统临时目录下的 `welford_norm_perf_cuda/`，可用 `WELFORD_CUDA_OUTPUT_DIR`
+指定仓库外目录。输出包含每项的 Chrome trace、kernel 明细、按 kernel 分组的统计、
+`run_info.json` 和 `perf_summary.csv`。
+
+计时为 active 阶段 CUDA kernel 总 duration 除以 10 次 forward，不包括 CPU 提交和 memcpy。
+默认校验精度与采集有效性；需要原始脚本的 5% 性能门槛时，设置
+`WELFORD_CUDA_MAX_DEGRADE_PCT=5`。CUDA 路径使用上游 Inductor 默认策略，
+不设置 NPU 的 Welford 开关，也不将 `R > 4096` 视为 CUDA 非 persistent 的判定条件。
+
+## NPU 单项核验
+
+需要目标环境的 PyTorch、torch_npu、Triton 和 pytest。先在允许的空闲物理卡上设置
+`ASCEND_RT_VISIBLE_DEVICES`，映射后脚本使用逻辑卡 0。在仓库外工作目录执行：
+
+```bash
+python <repo>/scripts/tests/welford/run_welford_norm_audit.py \
+    --case full_reduction --output-dir <outside-repo>/full_reduction
+```
+
+`--case` 可选值：
+
+```text
+layernorm layernorm_large rmsnorm rmsnorm_large
+batchnorm batchnorm_large groupnorm groupnorm_large
+instancenorm instancenorm_large full_reduction tail_block
+```
+
+每次必须使用全新的输出目录。需要 Welford 关闭的诊断对照时，增加 `--welford off`；
+脚本会显式设置实际使用的 `torch_npu._inductor.config.enable_welford`。
+
+核验入口保留原始 profiler、预热次数、输入构造和 Avg Time 汇总逻辑，
+将原始性能回归断言作为结果记录，避免因一项慢于 eager 而丢失证据。
+`audit.json` 包含每条统计的 Count、Total、Avg、版本、输入 stride 和精度结果。
+普通输入使用 `rtol=1e-4, atol=1e-5` 比较 compiled 与 eager；
+`tail_block` 额外对完整输入分块计算 FP64 CPU 参考，分别检查两条路径，
+使用显式压力用例容差 `rtol=1e-3, atol=5e-3`。精度检查不在计时范围内。
+
+`kernel_total_per_forward_us` 记录的是原始 kernel 明细总和除以 10。
+解释该字段前需核对明细行数与统计表的 Count；原始明细可能与统计表的采集边界不同。
+判断当前用例是否有 Avg 汇总漏计，应检查该用例的实际 Count 和 Total，
+不能仅凭统计方式推断某项数据有误。
+
+输出目录还包含生成代码、编译缓存和 profiler 原始数据。这些产物应保留在仓库外；
+仓库只归档最终结果表和分析文档。精度不通过会记录在 `audit.json`，
+进程成功退出本身不代表精度通过。
