@@ -15,6 +15,18 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Welford</span>
+  <span class="tl-badge">NPU</span>
+</div>
+
+### [A5 大规约 Norm 的 Welford 性能与计时、精度核验](codegen/welford-large-reduction-npu-performance.html)
+
+记录 12 项实测与关闭对照，定位全规约并行不足、四项 eager 计时漏计和大均值输入的精度失败。
+</article>
+
 <article class="tl-feature tl-card-accent-blue" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>

@@ -5,6 +5,8 @@
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
+[A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)
+记录同样 12 项、Welford 关闭对照、实际计时修正与 tail_block 的精度检查。
 
 | 文件 | 用途 |
 | --- | --- |

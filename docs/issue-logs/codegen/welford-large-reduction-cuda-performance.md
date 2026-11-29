@@ -16,7 +16,8 @@ BatchNorm eager 实际调用 cuDNN，不能仅凭 kernel 名确认其内部统�
 
 测试入口是 [CUDA 测试脚本](../../../scripts/tests/welford/test_welford_norm_perf_cuda.py)，
 对应 [原始 NPU 脚本](../../../scripts/tests/welford/test_welford_norm_perf.py) 的 12 个固定场景。
-NPU 的实测与分析单独记录。
+[NPU 实测与分析](welford-large-reduction-npu-performance.md)单独记录，包含当前用例的实际计时漏计
+和 tail_block 精度失败；这些 NPU 问题没有在本轮 CUDA 用例中复现。
 
 ## 环境与计时
 
