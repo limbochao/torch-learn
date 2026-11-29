@@ -17,6 +17,9 @@ title: A5 大规约 Norm 的 Welford 性能、计时漏计与精度问题
 [RTX 4090 实测](welford-large-reduction-cuda-performance.md)已完成对应 12 项，
 CUDA 的算法路径、拆分和 eager 实现需要单独看，不能直接套用 NPU 结论。
 
+[NPU 能力对照](#npu-capability-gaps)汇总已确认的实现缺口、源码位置和待验证的优化方向；
+[分块适配入口](#npu-welford-split)说明为什么需要同时处理 `num_splits` 与 Welford 合并。
+
 ## 范围、环境与复现
 
 原始脚本为 [test_welford_norm_perf.py](../../../scripts/tests/welford/test_welford_norm_perf.py)，
@@ -244,7 +247,7 @@ tail_block 两侧分别对 FP64 的压力容差检查通过。完整字段见对
 
 ## full_reduction：没有把大规约交给多个 program
 
-`torch_npu/_inductor/ir.py:47` 的 `should_split` 排除
+`torch_npu/_inductor/ir.py:48` 的 `should_split` 排除
 `welford_reduce/welford_combine`；M=1 时最终 split=1。
 `runtime/triton_heuristics.py:3489` 将 reduction runtime block 设成整个规约轴。
 实际 `R0BLOCK=8388608`、`R0BLOCK_SUB=8192`，grid=1，循环 1024 次。
@@ -295,6 +298,49 @@ R1BLOCK_SUB=4096，每份只有两轮 R 循环。
 GPU 实际使用 512 份 Welford、每份 8 轮，再合并统计，13.117 μs；
 两侧拆分策略存在直接代码差异，不能只根据 Welford 名称推断性能。
 
+<a id="npu-welford-split"></a>
+
+### GPU 已经分块，NPU 应如何接入 num_splits
+
+GPU 的 13.117 μs 已包括第一个统计 kernel 的 11.7695 μs，以及第二个合并 kernel 的 1.3473 μs。
+512 份统计各处理 16384 个元素，R tile=2048，每份循环 8 次。
+这里的 split 把同一组统计交给多个 program；NPU 当前的 R0BLOCK_SUB=8192
+只是一个 program 内每轮的 tile，整个输入仍由它完成 1024 轮。
+
+实测 PyTorch 版本已经提供分块 IR，源码位置相对 `torch/_inductor/`：
+
+| 位置 | 已有行为 |
+| --- | --- |
+| `ir.py:2627`、`:2642` | `WelfordReduction.create` 调用 `Reduction.num_splits`；split>1 时进入多阶段规约 |
+| `ir.py:2726` | 按 ceil(R/split) 建立每份规约，产生 mean、m2、count 三个中间结果 |
+| `ir.py:2762` | 创建第二阶段 `welford_combine`，读取部分统计并合并 |
+| `ir.py:2702` | 不能整除时通过 combine 和 mask 处理尾部，使无效输入不计入 count |
+
+NPU 的 `torch_npu/_inductor/ir.py:85` 替换了 `Reduction.num_splits`，所以适配入口可以复用。
+当前实现需要配套解决以下问题，源码位置相对 `torch_npu/_inductor/`：
+
+1. `ir.py:48` 排除了 `welford_reduce` 和 `welford_combine`。
+   建议先为本例这种静态 M=1、大 R 的第一阶段开启拆分，最终合并先保持 split=1。
+   `ir.py:9` 的现有策略只取大于 1 的规约轴长的最小值；分块数量还需要结合每份工作量、
+   NPU 核数和合并开销验证，不能直接固定为 GPU 的 512。
+2. `codegen/triton.py:4546` 的 persistent 分支中，`:4745` 对 `welford_combine` 明确抛错。
+   persistent 在这里指不通过循环分多轮处理规约轴的代码路径。
+   循环路径的 `:4238` 已有 combine 状态更新，但不能据此认为所有合并模式都已支持。
+   需要补齐 persistent 分支，或显式选择循环路径并验证；当前未运行放开 split 后的编译实验。
+3. 循环路径最终在 `codegen/triton.py:4256` 调用 NPU 的 `welford` helper。
+   `runtime/triton_helpers.py:138` 把中心化状态转成原始平方和再相减，存在下节已实测的精度问题。
+   分块实现需要稳定合并 mean/m2/count；m2 是中心化平方差和，count 是各块有效元素数。
+   尾块长度不同时，不能直接平均各块的方差，上游的 mask 和 count 语义需要保留。
+
+第二阶段仍调用 `WelfordReduction.create`，因此拆分策略还需要明确终止条件。
+不能把两个 Welford 类型从排除列表删除后直接复用 `min(axis_length)`：
+对于 M=1、R=S 的合并阶段，这会再次返回 split=S，最终又创建相同的 R=S 合并。
+这是源码调用关系能推导出的递归问题；尚未作为运行时失败进行复现。
+初步方案让最终合并返回 split=1，可明确结束拆分。
+
+28.875 μs 属于关闭 Welford 后的四次 kernel 路径，尚无 NPU 分块 Welford 的实测耗时。
+验证拆分收益时应保持 Welford 开启，对比 split=1 与 split>1，记录各阶段时间、grid、tile 和精度。
+
 ## tail_block：大均值下的实际精度失败
 
 该输入共有 67,100,672 个元素。开启时，compiled 相对完整 FP64 参考有
@@ -330,6 +376,45 @@ new_m2 = total_sum_x2 - total_weight * new_mean * new_mean
 关闭为相同 R tile、三次输入遍历，X1BLOCK_SUB=8。
 8191 还使相邻行起点偏移不再按 8192 对齐。这里有实际 tile、mask、遍历差异，
 尚未通过固定 tile 实验分离各项影响，不把全部性能差距归因于 mask 或数值合并。
+
+<a id="npu-capability-gaps"></a>
+
+## NPU Welford 的能力缺口与验证方向
+
+下表基于环境表中 `perf/welford-dev` 的明确提交。前三项已有源码或精度结果支持；
+后三项记录当前用例暴露的优化方向，尚未通过修改后的实现验证收益。
+表内源码路径相对 `torch_npu/_inductor/`，逐项配置和计时见前面的生成行为与开关对照。
+
+| 能力 | 当前分支的证据 | 需要完成的工作 |
+| --- | --- | --- |
+| 跨 program 分块 | `ir.py:48` 排除 Welford；full_reduction 为 1 个 program、1024 轮 | 接通小 M、大 R 的部分统计与合并 |
+| 完整的 combine codegen | `codegen/triton.py:4745` 的 persistent 分支明确抛错 | 补齐该分支，或显式使用循环路径并验证 |
+| 数值稳定的合并 | `runtime/triton_helpers.py:138` 使用原始矩相减；tail_block 精度失败 | 稳定合并 mean/m2/count，验证大均值和尾块 |
+| 按工作量选择 split | `ir.py:9` 取最小轴长，`:71` 只为 M=1 考虑拆分 | 结合 M、R、核数与合并成本验证策略及终止条件 |
+| tile 与循环组织 | InstanceNorm 开启时共 50 轮，关闭时共 39 轮 | 保持 Welford 开启，对比固定 tile 和循环配置 |
+| 统计与输出融合 | GroupNorm 为两个 kernel，eager 为一个；compiled 统计本身也慢 | 查明未融合原因，同时优化统计阶段 |
+
+“按工作量选择 split”还涉及多组统计场景。GPU 的 `choices.py:500` 根据 M 与 SM 数决定是否拆分；
+本轮 M=64 的 BatchNorm 拆成每组 7 份，M=256 的 large 项保持每组 1 份。
+NPU 当前 M>1 直接返回 split=1。这个代码差异说明现有策略不能覆盖 GPU 的选择范围，
+但尚不能证明 NPU 上这些场景都应拆分；需要针对实际核数、tile 和合并成本验证。
+
+BatchNorm 两项已选择 `simt_only`，状态更新分别循环 98、25 轮。
+同 tile、同编译模式的关闭对照分别从 68.562、123.223 μs 增至 80.558、135.527 μs，
+所以这两项已有 Welford 开启路径较快的证据，仍慢于 eager 的部分要继续定位循环和输出实现。
+尚未做固定配置的 SIMT/SIMD 对照，不能将差距直接判定为缺少 SIMD 能力。
+
+后续验证应分别回答以下问题，避免将功能修复与调度变化的收益混为一项：
+
+| 验证目标 | 对照方式 | 需要记录的结果 |
+| --- | --- | --- |
+| 分块是否消除单 program 长循环 | Welford 始终开启，比较 split=1 与 split>1 | 分块和合并各自耗时、program 数、tile、完整精度 |
+| 合并是否正确且稳定 | 覆盖原 full_reduction、非整除长度、大均值小方差输入 | mean/var 的 FP64 对照、有效 count、非有限值数 |
+| persistent 与循环合并是否可用 | 明确选中两种 codegen 路径，检查生成代码 | 编译与运行结果、两种路径的精度和耗时 |
+| tile 或融合是否贡献收益 | 固定统计算法，每次只改变一个可控制的配置 | 实际选中配置、阶段耗时；融合验证还需调度证据 |
+
+上述是适配和实验方案，当前文档仍记录原分支实测，没有声称这些能力已经补齐。
+GPU 实现收益及其归因边界见[GPU 证据汇总](welford-large-reduction-cuda-performance.md#gpu-benefit-evidence)。
 
 ## 用例设计与“减少遍历”的准确含义
 

@@ -14,6 +14,9 @@ CUDA 生成代码把该规约拆成 512 个部分统计，再用一个 kernel �
 LayerNorm、GroupNorm、InstanceNorm、full_reduction 的 CUDA eager 本身也采用 Welford。
 BatchNorm eager 实际调用 cuDNN，不能仅凭 kernel 名确认其内部统计公式。
 
+[收益证据汇总](#gpu-benefit-evidence)列出并行拆分、融合和线程布局各自有哪些实测支持；
+NPU 需要补齐的分块、合并与调度能力见[能力对照](welford-large-reduction-npu-performance.md#npu-capability-gaps)。
+
 测试入口是 [CUDA 测试脚本](../../../scripts/tests/welford/test_welford_norm_perf_cuda.py)，
 对应 [原始 NPU 脚本](../../../scripts/tests/welford/test_welford_norm_perf.py) 的 12 个固定场景。
 [NPU 实测与分析](welford-large-reduction-npu-performance.md)单独记录，包含当前用例的实际计时漏计
@@ -100,6 +103,40 @@ R0_BLOCK 是 program 每轮处理的规约 tile，循环次数为 ceil(分块后
 `choices.py:500` 在 M≥2×SM 时不拆分，较少输出时按每个设备的线程量选择 split。
 本机 128 SM，所以 M=256 的 batchnorm_large 不拆，M=64 的 batchnorm 拆成 7 份。
 这也说明只比较 R 不能判断并行策略。
+
+<a id="gpu-benefit-evidence"></a>
+
+## GPU 性能收益的证据与归因范围
+
+本次已经测得默认 Inductor 比 eager 快，并核对了生成代码和逐 kernel 耗时。
+其中多个 eager 实现也使用 Welford，因此下面解释的是这组 GPU 实现的差异。
+“同一实现改用 Welford 后是否更快”还需要单独的算法对照。
+
+下表耗时单位为 μs，来自上文链接的性能与 kernel CSV；统计加合并的耗时按 CSV 原始精度求和。
+
+| 场景 | 已确认的执行差异与耗时 | 当前能解释到的范围 |
+| --- | --- | --- |
+| GroupNorm | 统计块 128→256；eager 统计 6.461，Inductor 统计加合并 4.659 | 已定位统计阶段节省；两侧均为 3 个 kernel |
+| GroupNorm large | 统计块 64→256；统计 11.523→3.571，加合并 1.033 | 统计加合并节省 6.919，解释大部分总体差值 |
+| InstanceNorm | 统计、invstd、输出由 3 个 kernel 融合为 1 个；17.168→8.224 | 已确认融合及整体收益，尚未分离融合的独立贡献 |
+| InstanceNorm large | 统计块 128→256；统计加合并 4.867，对照 eager 统计 6.934 | 两侧均为 3 个 kernel，统计和输出阶段都缩短 |
+| tail_block | eager 分开统计、输出，Inductor 保持融合；880.535→585.180 | 已确认带尾块的融合实现更快，且完整 FP64 校验通过 |
+| full_reduction | Inductor 为 512 份统计加合并，13.117；eager 384 块，13.814 | 两侧均并行执行 Welford；不能把差值都归于 split 数量 |
+| BatchNorm | eager 64 块，Inductor 448 份统计；29.904→26.541 | 已确认并行度变化；cuDNN 内部阶段没有单独计时 |
+| LayerNorm 两项 | 两侧均单 kernel、同 grid；每块线程数 128→512 | 已确认布局差异，尚未用固定配置实验分离收益来源 |
+| BatchNorm large | 两侧均 256 块、512 线程；132.694→107.522 | 已确认整体收益，具体 kernel 内部差距尚未定位 |
+| RMSNorm 两项 | 两侧均计算平方和，没有 Welford | 性能差距属于 RMSNorm 实现，不计作 Welford 收益 |
+
+GroupNorm large 提供了阶段计时证据：统计加合并比 eager 统计少 6.919 μs。
+但这些阶段内部的 tile 和规约实现也不同，这个数值不是只修改 split 参数的单变量收益。
+InstanceNorm 和 tail_block 则有实际融合差异；当前记录能确认融合后的整体时间，
+没有单独测量 launch、中间 buffer 访问和算术各自节省了多少。
+
+要进一步回答算法本身的收益，需要在 GPU 上比较 Welford 与中心化两步统计，
+尽量固定 split、tile、线程数和输出融合方式，并检查实际生成代码是否满足这些条件。
+两种统计方法的输入扫描与算术工作本来就不同，应作为比较内容保留。
+若编译器同时改变了拆分或融合，应记录为完整编译路径的差异。
+这些控制实验尚未执行，当前表格不包含 GPU Welford 关闭结果。
 
 ## 逐项性能解释
 
