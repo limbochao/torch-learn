@@ -94,6 +94,29 @@ Welford 在一次输入扫描中更新 `(mean, m2, count)`，其中 `m2` 是中�
 `var_mean_welford_` 创建一次 WelfordReduction。NPU 对应实现位于
 `torch_npu/_inductor/lowering.py::var_mean_helper_`。
 
+这里可以用当前 full_reduction 给出明确反例：CUDA eager 的 `var_mean` 自身使用 Welford，
+不能把 eager 当成“先 mean、再中心化平方和”的两遍统计基线。
+这项结论来自已安装 PyTorch 对应提交的源代码，不依赖 GPU 性能测量：
+
+| PyTorch `cf30153c4c131c8164ee7798e5022d810682e2cb` 中的位置 | 代码证据 | 能支持的结论 |
+| --- | --- | --- |
+| `lowering.py:7053`，`var_mean_sum_` | 先 mean，再 diffs/sum | 后一个统计阶段依赖前一个阶段 |
+| `lowering.py:7079`，`use_two_step_variance` | 注释说明 Welford 每个元素运算更多，大规约可避免再次遍历 | 省遍历只是性能权衡的一项 |
+| `ReduceMomentKernel.cu:15` | `using ops_t = WelfordOps<...>` | CUDA eager 的 full_reduction 已使用 Welford |
+| `codegen/triton.py:4867` | persistent 非 cooperative 分支调用 `welford_reduce_fallback` | Welford IR 不一定生成 Welford 算法 |
+| `codegen/simd.py:1411` | 同一个 `value` 用于 sum 和中心化平方和 | 两次算术规约可以复用已载入的 tile |
+
+Python 文件均位于 `torch/_inductor/`；CUDA 文件位于 `aten/src/ATen/native/cuda/`。
+eager 的调用链也可以直接核对：`aten/src/ATen/native/ReduceOps.cpp:2037` 的 `var_mean_out`
+调用 `std_var_mean_out`，后者在第 2005 行调用 `std_var_stub`；
+`ReduceMomentKernel.cu:71` 将该 stub 注册到上述 CUDA 实现。
+
+因此，原句中的“理论收益”应限定为：相对需要重新加载输入的两步统计实现，Welford 有机会
+少一次统计扫描；相对 CUDA eager 的 full_reduction，这项算法差异并不存在。
+是否更快还需要比较具体的并行拆分与生成实现。本文已取得的 NPU 结构证据恰好是
+compiled 只有 1 个 program，而 eager 的 Block Num 为 55；这与“统计扫描少一次”属于不同维度。
+CUDA 上对应的实际 grid、kernel 数和耗时仍待采集，不能把 NPU 的结论直接移植过去。
+
 ## 用例设计的确定结论
 
 原始输入 shape、R 计算及 Norm 调用语义与上表一致。
@@ -211,4 +234,10 @@ new_m2 = total_sum_x2 - total_weight * new_mean * new_mean
 最终汇总表应同时列出原始 Avg 口径和有证据需要修正时的 forward 口径。
 
 本次只新增测试/核验脚本及说明，未修改 torch_npu 算法或调度实现。
-脚本语法检查和 `git diff --check` 已通过；CUDA 脚本尚未上 GPU 运行。
+脚本语法检查和 `git diff --check` 已通过。
+
+2026-11-29 已按优先级准备 GPU_4090 的 `pytorch-dev-gpu67` 容器：Python 3.12.3、
+PyTorch 2.13.0+cu126、CUDA 12.6、Triton 3.7.1，PyTorch 提交与上表一致。
+独立环境中 `pytest --collect-only` 成功收集全部 12 项；这仅证明测试入口和依赖可加载，
+不是设备执行通过。容器中 NVML 报 `Unknown Error`，PyTorch 检测到 0 张 CUDA 卡，
+尚未获得任何 GPU 实测数据。宿主机能识别两张卡；恢复容器设备访问后，仍需检查当时的占用。
