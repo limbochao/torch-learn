@@ -4,21 +4,20 @@ title: A5 大规约 Norm 的 Welford 性能、计时漏计与精度问题
 
 # A5 大规约 Norm 的 Welford 性能、计时漏计与精度问题
 
-2026-11-29 完成 `perf/welford-dev` 的 12 个固定 FP32 用例。当前结果有三项需要先纠正：
+2026-11-29 完成 `perf/welford-dev` 的 12 个固定 FP32 用例。按生成代码和设备计时区分四件事：
 
-- 原脚本在两项 BatchNorm、两项 InstanceNorm 上漏计 eager 的重复 `Fill`。
+- 两项 RMSNorm 在 NPU 和 CUDA 都只规约 `x²`，[没有进入方差 lowering](#npu-welford-path)；
+  其余 10 项的统计 kernel 在两端都生成了 Welford。
+- 原脚本在两项 BatchNorm、两项 InstanceNorm 上[漏计了 eager 的重复 `Fill`](#npu-eager-timing)。
   修正后，InstanceNorm large 的 Inductor 为 14.963 μs，eager 为 18.975 μs，实际是 Inductor 更快。
-- full_reduction 的 1016.512 μs 来自单 program 内的 1024 轮规约；
+- full_reduction 已使用 Welford，但没有跨 program 拆分，单 program 内的 1024 轮规约耗时 1016.512 μs；
   关闭 Welford 后启用分块规约，降到 28.875 μs，精度通过。
 - tail_block 开启 Welford 时精度失败，出现 23,450,833 个非有限输出。
   这项耗时不能作为正确实现之间的性能比较。关闭 Welford 后 FP64 参考检查通过。
 
-另外，两个 RMSNorm 计算平方和，没有使用 Welford。不能把它们的差距归因于这个算法。
-[RTX 4090 实测](welford-large-reduction-cuda-performance.md)已完成对应 12 项，
-CUDA 的算法路径、拆分和 eager 实现需要单独看，不能直接套用 NPU 结论。
-
-[NPU 能力对照](#npu-capability-gaps)汇总已确认的实现缺口、源码位置和待验证的优化方向；
-[分块适配入口](#npu-welford-split)说明为什么需要同时处理 `num_splits` 与 Welford 合并。
+[性能归因](#npu-perf-attribution)区分已确认的拆核、可优化的 tiling 和尚待验证的后端性能问题；
+[分块适配方案](#npu-welford-split)说明如何接通 `num_splits` 与稳定合并。
+CUDA 的完整配置和 eager 实现见 [RTX 4090 实测](welford-large-reduction-cuda-performance.md)。
 
 ## 范围、环境与复现
 
@@ -57,15 +56,65 @@ python <repo>/scripts/tests/welford/run_welford_norm_audit.py \
 每次使用新的输出目录。其他 tag、精度容差和 CUDA 入口见
 [脚本说明](../../../scripts/tests/welford/README.md)。
 
+<a id="npu-welford-path"></a>
+
+## 两项 RMSNorm 为什么没有进入 Welford
+
+**不是开关未生效，也不是 Triton 编译时回退。** 两项 RMSNorm 的 `audit.json` 均为
+`effective_enable_welford=true`。`F.rms_norm` 计算的是 `x * rsqrt(sum(x²) / R + eps) * weight`，
+不需要先算 `mean(x)`，也不需要算中心化方差 `mean((x - mean(x))²)`。
+
+1. **分解与 lowering。** 实测 PyTorch 提交的 `torch/_decomp/decompositions.py:1946–1981`
+   将 `aten._fused_rms_norm` 展开为 `pow(x, 2) → aten.mean.dim → rsqrt → mul`。
+   NPU 的 `fx_graph_readable.py` 与 CUDA 的 `fx_graph_transformed.py` 都保留了这条链。
+   `torch/_inductor/lowering.py:7037–7050` 将这个 `mean` 降为 `sum / R`，
+   `:7473–7480` 创建普通 `sum` 规约；输入已经是 `x²`，图里没有 `aten.var_mean` 或 `aten.var`。
+   因此根本不会调用 NPU 的 `var_mean_helper_`（`torch_npu/_inductor/lowering.py:654–699`），
+   也不会调用 CUDA 的方差 helper（`torch/_inductor/lowering.py:7172–7208`）。
+2. **NPU 生成 DSL。** `triton_red_fused__fused_rms_norm_0` 的统计循环为 `x*x` 累加，
+   `_tmp4` 沿 R 做 `tl.sum`；输出按 `sum / 8192` 求缩放因子。`output_code.py` 摘录：
+
+   ```python
+                   tmp1 = tmp0 * tmp0
+                   tmp2 = tl.broadcast_to(tmp1, [Y0BLOCK_SUB, X1BLOCK_SUB, R2BLOCK_SUB])
+                   tmp3 = tl.reshape(tmp2, [Y0BLOCK_SUB, X1BLOCK_SUB, R2BLOCK_SUB])
+                   tmp5 = _tmp4 + tmp3
+                   _tmp4 = tl.where(tl.reshape((r2_mask & x1_mask & y0_mask), [Y0BLOCK_SUB, X1BLOCK_SUB, R2BLOCK_SUB]), tmp5, _tmp4)
+               tmp4 = tl.sum(_tmp4, 2).reshape(Y0BLOCK_SUB, X1BLOCK_SUB, 1)
+   ```
+
+3. **CUDA 也不走 Welford。** 实测 CUDA 的同名 compiled kernel 只是把 R 维放在 axis 1：
+
+   ```python
+           tmp1 = tmp0 * tmp0
+           tmp2 = tl.broadcast_to(tmp1, [XBLOCK, R0_BLOCK])
+           tmp4 = _tmp3 + tmp2
+           _tmp3 = tl.where(r0_mask & xmask, tmp4, _tmp3)
+       tmp3 = tl.sum(_tmp3, 1)[:, None]
+   ```
+
+   两端普通/large 的 kernel 都没有 mean/m2/count 三份状态，也没有 `welford*` 调用。
+   CUDA eager trace 则记录了 `vectorized_layer_norm_kernel<float, float, true>`；第三个模板参数
+   是 `rms_norm`，`aten/src/ATen/native/cuda/layer_norm_kernel.cu:130–184` 的 `true` 分支只累加、
+   合并平方和。虽然内部函数名带 `Welford`，实际没有更新均值和计数。
+
+作为正对照，其余 10 项的生成代码在 NPU（开关 on）和 CUDA（上游默认）都有 `welford_reduce`。
+例如 NPU `native_layer_norm` 直接调用 `var_mean_helper_(..., allow_welford=True)`
+（`torch_npu/_inductor/lowering.py:1027–1034`）；`aten.var_mean` 也允许 Welford，短规约才考虑两步方差。
+CUDA 本轮为 FP32，R 至少 6400，超过 `use_two_step_variance` 对 FP32 使用的阈值 8
+（`torch/_inductor/lowering.py:7079–7119`、`config.py:991`），所以这些方差场景同样走 Welford。
+**full_reduction 是启用了 Welford 但没启用拆分，和 RMSNorm 没进入 Welford 是两件事。**
+
 ## 12 项实测结果
 
 时间为 10 次 forward 内设备 kernel 的总 duration / 10，不含主机提交与同步等待。
 编译、预热、输入构造、精度检查均不计时。比值为 eager / Inductor × 100%。
+Inductor 使用 Welford 开关 on；两项 RMSNorm 实际仍是普通平方和规约。
 两项 BatchNorm、两项 InstanceNorm 使用修正后的 eager 时间。
 [性能 CSV](assets/welford-large-reduction/npu-perf-summary.csv)同时保存原 Avg 口径、
 修正口径和用户原始报表，避免把不同采集批次混在一起。
 
-| 用例 | R | Welford 开启 μs | eager μs | 比值 | 精度 |
+| 用例 | R | Inductor μs | eager μs | 比值 | 精度 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | layernorm | 8192 | 407.495 | 374.396 | 91.88% | PASS |
 | layernorm_large | 8192 | 405.152 | 375.029 | 92.56% | PASS |
@@ -84,30 +133,46 @@ python <repo>/scripts/tests/welford/run_welford_norm_audit.py \
 tail_block 的失败同时由完整 FP64 参考确认，详见精度章节。
 RMSNorm 首轮耗时与给定报表差异较大，复核结果单列在开关对照章节；不据此推断缓存命中率。
 
-## 当前哪些用例确实统计错误
+<a id="npu-eager-timing"></a>
 
-原始 `parse_op_statistic` 对每个 OP Type 的 `Avg Time(us)` 相加。
-本轮两项 BatchNorm 的每次 forward 明细为 `Fill → Fill → BatchNormV3`；
-两项 InstanceNorm 为四次 `Fill` 后接一次 `BatchNormV3`。
-它们分别在 10 次采集中产生 20、40 次 Fill，但 Avg 只代表一次 Fill。
+## eager 漏计的证据：Fill 已采集，但汇总时只算了一次
 
-| 用例 | Fill Count | BatchNormV3 Count | 原 sum(Avg) μs | sum(Total)/10 μs | 少计内容 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| batchnorm | 20 | 10 | 27.846 | 29.3852 | 每轮 1 次 Fill |
-| batchnorm_large | 20 | 10 | 37.572 | 39.4920 | 每轮 1 次 Fill |
-| instancenorm | 40 | 10 | 12.880 | 17.3780 | 每轮 3 次 Fill |
-| instancenorm_large | 40 | 10 | 14.315 | 18.9752 | 每轮 3 次 Fill |
+**脚本证据。** `test_welford_norm_perf.py:141–151` 的 active 窗口是 10 个 step，每个 step 执行一次 forward。
+`parse_op_statistic`（`:180–185`）读取每个 OP Type 的 `Count`、`Total Time(us)`、`Avg Time(us)`，
+但最后执行的是 `total_avg_time += avg_time`。`Avg` 的分母是该类型的调用次数，不是 10 次 forward。
+只要某类 kernel 每轮执行多次，`sum(Avg)` 就漏算；应按 `sum(Total Time(us)) / 10` 归一化。
 
-例如 batchnorm 的统计为 BatchNormV3 Total=263.088 μs、Count=10，
-Fill Total=30.764 μs、Count=20。因此一次 forward 为
-`(263.088+30.764)/10=29.3852 μs`，不是 `26.308+1.538=27.846 μs`。
-这是当前用例的实际漏计，不是对计时方法的泛化推论。
+**逐次明细。** `kernel_details.csv` 中，两项 BatchNorm 的 `Fill, Fill, BatchNormV3` 序列各重复 10 次，
+两项 InstanceNorm 的 `Fill, Fill, Fill, Fill, BatchNormV3` 序列也各重复 10 次。
+四份 eager 明细各自只有一个 stream；按 `Type` 聚合，Count 和 Duration 之和与
+`op_statistic.csv` 对应 OP Type 完全一致。以 `instancenorm_large` 的前五行（一次 forward）为例：
+
+```csv
+Type,Duration(us)
+Fill,1.737
+Fill,2.016
+Fill,1.596
+Fill,1.411
+BatchNormV3,12.683
+```
+
+**聚合复算。** 下表左侧是原始 `op_statistic.csv` 的 Count 和 Total（μs）；
+[kernel CSV](assets/welford-large-reduction/npu-kernel-summary.csv)同时保留了 Avg 与明细行数。
+
+| 用例 | Fill Count / Total | BatchNormV3 Count / Total | 明细行数 | 原 sum(Avg) μs | sum(Total)/10 μs | 每轮少计 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| batchnorm | 20 / 30.764 | 10 / 263.088 | 30 | 27.846 | 29.3852 | 1 次 Fill |
+| batchnorm_large | 20 / 38.387 | 10 / 356.533 | 30 | 37.572 | 39.4920 | 1 次 Fill |
+| instancenorm | 40 / 59.955 | 10 / 113.825 | 50 | 12.880 | 17.3780 | 3 次 Fill |
+| instancenorm_large | 40 / 62.113 | 10 / 127.639 | 50 | 14.315 | 18.9752 | 3 次 Fill |
+
+例如 `instancenorm_large`：原公式 `1.552 + 12.763 = 14.315 μs`，小于 Inductor 的 14.9634 μs；
+明确把 40 次 Fill 按 10 次 forward 摊回去后，`(62.113 + 127.639) / 10 = 18.9752 μs`，结论反转。
 
 其余 8 项首轮两侧各 OP Type 的 Count 均为 10；两项 GroupNorm 的两个 compiled 类型
 也各为 10。它们的 sum(Avg) 与 sum(Total)/10 在 CSV 截断精度内一致，未发现这种漏计。
 首轮 24 份明细及补充对照的 24 份明细，在按统计 Count/Total 对齐后均为同一 stream，
 未发现 kernel 时间重叠。
-[kernel CSV](assets/welford-large-reduction/npu-kernel-summary.csv)保留这些计数和每轮贡献。
 
 部分单 kernel 明细有 11 行，而统计表为 10 次；后 10 行之和与统计 Total 对齐。
 额外一行没有计入性能表。不能把未对齐的 11 条明细直接除以 10。
@@ -117,7 +182,9 @@ Fill Total=30.764 μs、Count=20。因此一次 forward 为
 Count=20。其原 Avg 汇总为 27.623 μs，修正后为 28.8749 μs；
 这不改变“首轮开启 Welford 的 full_reduction 没有漏计”的结论。
 
-## 每项差距对应的实际生成行为
+<a id="npu-perf-attribution"></a>
+
+## 相对 eager 的性能差距：能定位到哪一层
 
 M 是独立统计组数，R 是每组规约长度。program 是 Triton 的一个独立调度实例；
 tile 是每轮处理的一小块输入。下表的 R 循环为每个外层 tile 的统计循环，program 可以串行处理多个外层 tile；
@@ -144,44 +211,91 @@ Block Num 是 profiler 报告的设备 block 数，不总等于逻辑 program �
 Y0BLOCK_SUB=1、X1BLOCK_SUB=3、R2BLOCK_SUB=2048。
 前者 grid=`4×ceil(2048/152)=56`，后者为 `2×ceil(4096/152)=54`；
 每个 program 内最多分 51 组、每组 3 行，统计和输出各做 4 轮 R 循环。
-eager 均为 56 block 的 LayerNormV4。这里没有 compiled 额外 kernel 的开销，
-也没有相对 eager 少一次输入扫描的证据；需要看开关对照中的统计工作与 tile 变化。
+eager 均为 56 block 的 LayerNormV4。两侧各一个 kernel；NPU 的 TTIR（Triton 的中间表示）
+仍有三份循环累加状态、循环内除法和循环后三次单输入 `tt.reduce`。
+关闭 Welford 后仍慢约 24–26 μs，故差距不是由 Welford 独有；可先对照每 program 的行数、
+R tile 和统计/输出间的输入复用，尚无证据把差值归给后端的某条指令。
 
-**RMSNorm 两项。** 生成代码只有 `x*x`、sum、rsqrt、乘 weight，没有 Welford helper。
-普通项 X1BLOCK=40、X1BLOCK_SUB=2、R2BLOCK_SUB=4096；
-large 项 X1BLOCK=24、X1BLOCK_SUB=8、R2BLOCK_SUB=2048。
-两侧都为单 kernel，差距发生在平方和、输出与调度实现内部。
-large 项只减少 M，没有增加 R；不能根据名称把它理解为更长的规约。
+**RMSNorm 两项。** 普通项 X1BLOCK=40、X1BLOCK_SUB=2、R2BLOCK_SUB=4096；
+large 项 X1BLOCK=24、X1BLOCK_SUB=8、R2BLOCK_SUB=2048。两侧都是一个 kernel，
+Inductor 的 TTIR 仍有先规约、后输出的两次 `tt.load` 输入循环；
+`rsqrt` 已被提到输出循环前，不能按 DSL 表面位置认定它每轮重算。
+large 的 R 未增加，却每行从 2 轮变为 4 轮，复核选到更小 R tile 后为 16 轮。
+优先对照固定 grid 的 R tile 和同一行输入的片上复用；两次采集的时间与配置一起变化，
+还不能确定哪一项主导，也不能从 eager 的 kernel 名推断其访存次数。
 
-**BatchNorm 两项。** 实际选中的 compile_mode 均为 `simt_only`。
+**BatchNorm 两项。** 生成代码的 `npu_kernel_type=simd_simt_mix` 是候选类型，不代表最终执行模式。
+`runtime/triton_heuristics.py:907–909` 按候选配置传递编译模式；`best_config` 对应的缓存 metadata 为
+`compile_mode=simt_only`、`is_pure_simt=true`。
 普通项 XBLOCK=2、R0_BLOCK=1024，两个通道一起做 98 轮；
 large 项 XBLOCK=1、R0_BLOCK=2048，每通道做 25 轮，最后一轮有 mask。
 每轮 Welford 维护 mean、m2、weight 三份状态，后轮依赖前轮结果，
-中间表示保留 `new_mean = mean + (value-mean)/new_weight` 的除法。
-随后再次扫描输入进行归一化；地址由 `r%3136 + 3136*c + stride_n*(r//3136)` 构造。
-这里能确认长循环、状态更新和非连续跨批次寻址，不能在缺少 CANN 内部源码的情况下
-宣称 eager 使用了某一种方差算法。关闭对照保持相同的 XBLOCK、R0_BLOCK 和编译模式，但增加为三次输入遍历，
-普通项从 68.562 变为 80.558 μs，large 从 123.223 变为 135.527 μs。
-这两项在本轮开启 Welford 反而更快。因此，相对 eager 的劣化不能说成 Welford 开关造成，
-应针对这条 SIMT 长循环 Norm 实现继续优化；本轮没有固定配置强制 SIMD 的对照，
-不能量化 SIMT 模式单独承担了多少差距。
+TTIR 的 `scf.for` 里仍有 `arith.divf` 更新均值。输入地址为
+`r%3136 + 3136*c + stride_n*(r//3136)`：一个 H×W 平面内连续，跨 N 才跳 stride；输出再扫一次。
+关闭对照的 XBLOCK、R0_BLOCK 和编译模式相同，但增加为三次输入遍历，设备时间反而增加约 12 μs。
+因此差距在同一个 kernel 内的长规约和输出路径，不是额外 launch，也不是打开 Welford 才产生劣化。
+下一步应在 Welford 开启时对照每通道跨 program 分块，或保持 tile、grid 不变对照两种编译模式；
+目前既未量化 SIMT 模式的成本，也没有本次 CANN eager 所用统计公式的证据。
 
-**GroupNorm 两项。** 生成图把均值、m2 写入中间 buffer，另一个 pointwise kernel
-读取统计量、输入、weight、bias 再输出。两项 eager 都是融合的 GroupNormSilu kernel。
+**GroupNorm 两项。** 是能直接确认的 **Inductor 拆核**。以普通项 `output_code.py` 为例，
+两个 launch 有明确的数据依赖（仅摘录 launch 行）：
+
+```python
+            triton_red_fused_native_group_norm_0.run(arg0_1, buf0, buf1, 16, 8, 12544, stream=raw_stream0)
+            triton_poi_fused_native_group_norm_1.run(arg0_1, buf0, buf1, arg1_1, arg2_1, buf3, 16, 8, 16, 784, stream=raw_stream0)
+```
+
+统计核 `tl.store` 两个 buffer（mean、m2），输出核 `tl.load` 这两份统计量及原输入、weight、bias。
+这个边界在交给 Triton 编译之前就已经形成，关闭 Welford 仍是两个 kernel；eager 只有一个 `GroupNormSilu`。
 普通项 compiled 统计单独就比 eager 整体慢 3.975 μs，再加输出 6.822 μs；
-large 项统计 14.671 μs 已接近 eager 整体 14.711 μs，再加输出 6.741 μs。
-这给出实际耗时分解；没有单独记录 scheduler 的拒绝融合原因，不把某条融合规则猜作定论。
+large 项统计 14.671 μs 已接近 eager 整体 14.711 μs，差距主要出现在额外的输出阶段（6.741 μs）。
+这不是说融合后能省下全部 6.741 μs，输出本身仍要计算。
+可优先验证同一 program 按 `(N, G)` 完成统计和输出，按组内 r 坐标映射回通道索引加载仿射参数。
+首查 `codegen/scheduling.py:1040–1078` 的规约与输出分组、索引及 tiling 兼容性判断。
+本轮没有 `ir_pre_fusion`、`ir_post_fusion` 或 `WhyNoFuse` 日志，不能判定实际卡在哪一条规则。
 
 **InstanceNorm。** eager 经 BatchNorm 路径执行四个 Fill 和一个 BatchNormV3。
 compiled 把 512 行分为 32 个 program，每个 tile 含 16 行、每行 256 个 R 元素，
 统计与输出各循环 25 次。它只有一个 kernel，却耗时 27.639 μs，高于 eager 完整的 17.378 μs。
-因此此项不是 launch 数多，而是该融合 kernel 的统计和分块效率不足；开关对照进一步定位。
+因此差值发生在融合核内，不是 launch 数多。关闭时保持 16 行一组，R tile 增到 512，
+统计与输出合计由 50 轮降为 39 轮。小 R tile 是明确可调的生成策略；仍需固定 Welford 验证其独立收益。
 
 **InstanceNorm large。** compiled 的 R tile 提高到 8192，每行统计、输出各两轮，
 X0BLOCK=3、X0BLOCK_SUB=1；与 eager 都报告 43 block。
 eager 主 BatchNormV3 为 12.764 μs，比 compiled 的 14.963 μs 小，
 但四个 Fill 合计 6.211 μs 后 eager 为 18.975 μs。
 本轮按原 Avg 公式得到的“compiled 更慢”方向来自漏计 Fill，不能把这一行列为完整 forward 的劣化。
+
+### Triton 语言限制与后端性能问题如何区分
+
+- **Triton 语言不强制上述拆核或串行全规约。** `tl.reduce` 只归并当前 program 中的 tile，
+  并不调度多个 program；Inductor 可以生成部分统计和合并两个 kernel，
+  CUDA Welford 和 NPU 普通 sum 的 full_reduction 已分别实测。对于组内统计和输出，
+  NPU 的 LayerNorm、InstanceNorm 已实测在同一 Triton kernel 内完成；GroupNorm 应先查 Inductor 的融合/索引。
+- **有后端能力限制的线索，但未证实后端性能缺陷。** Triton `tl.reduce` API 支持 tuple 输入
+  （`python/triton/language/core.py:2625`）。本地 `triton-ascend@872fa1ed6` 的
+  `third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp:1212–1287` 说明
+  BiShengIR 的 `VReduce` 表达不了 Welford 的三输入，该转换只给静态 rank-1、axis=0 提供标量循环 fallback。
+  这不是 Triton 语言限制，也没有核对该源码与实测 wheel 同构建。本轮 NPU TTIR 的 Welford 结尾仍是
+  `sum_x`、`sum_x2`、`weight` 的三个单输入 `tt.reduce`，不能把现有劣化归到多输入 reduce 的 fallback。
+- **设备计数器只能帮助定位现象。** 例如 `kernel_details.csv` 的首轮 `aiv_vec_time(us)`，
+  BatchNorm 两项 compiled 均值为 67.637 / 121.477，eager 主核为 16.826 / 23.611；实际执行模式也不同。
+  这些是向量流水线字段，不是可从 kernel duration 中独立扣除的分段时间，不能据此判定除法、访存或 NPUIR 各占多少。
+
+后续先用现有 `output_code.py`、`.best_config` 固定 R tile、grid、`compile_mode` 和输入布局，
+复现单个 kernel 的计时。然后每次只改变一个因素：
+
+1. **隔离 Inductor。** 同后端、同公式，只改 DSL 的 tiling 或分块；GroupNorm 单独做融合对照。
+   如果时间缩短，说明至少这部分差距可由 Inductor 的调度或 codegen 优化。
+2. **隔离后端。** 固定 DSL、输入、grid、配置及编译模式，保存 TTIR 和后续 IR。
+   同一 TTIR 只换 Triton-Ascend 转换后若性能和适配 IR 均改变，检查该转换；同一适配 IR
+   只换 BiShengIR/NPUIR 后若性能改变，再检查向量化、GM/UB 搬运、流水或片上存储溢出。
+
+第二类需要按模式取中间产物：本地 Triton-Ascend 的 `third_party/ascend/backend/compiler.py:1376–1389`
+中，纯 SIMT 和 template 的编译阶段不同，不能假定都能拿到 `ttadapter`。
+当前可复核的产物有 DSL、TTIR、选中配置和 profiler，没有后续 IR 和固定配置的后端单变量对照。
+当前首查 **GroupNorm 的融合、BatchNorm 的长 R 调度、RMSNorm/InstanceNorm 的 tiling**，
+不能把其余差距直接判为 Triton-Ascend 或 NPUIR 性能不合理。
 
 ## 开关对照与 RMSNorm 复核
 
@@ -285,6 +399,9 @@ def triton_red_fused_var_mean_0(in_out_ptr0, in_ptr0, out_ptr0, r0_numel, R0BLOC
     tl.store(in_out_ptr0 + (tl.arange(0,1)), tmp9, None)
 ```
 
+不能只调大这个 kernel 的 grid：`r0_offset` 仅用于 mask 的上界，未加到 `tl.load` 的索引，
+两个 `tl.store` 也都写同一个标量位置。要先在 IR 中生成互不重叠的分块和对应的部分结果。
+
 关闭后，普通 sum 允许按原输入的两个规约维拆成 1024 份、每份 8192 个元素。
 统计 kernel 的 X0BLOCK=24，所以 grid=`ceil(1024/24)=43`；
 R1BLOCK_SUB=4096，每份只有两轮 R 循环。
@@ -300,7 +417,7 @@ GPU 实际使用 512 份 Welford、每份 8 轮，再合并统计，13.117 μs�
 
 <a id="npu-welford-split"></a>
 
-### GPU 已经分块，NPU 应如何接入 num_splits
+### `full_reduction` 接入 `num_splits` 的初步方案
 
 GPU 的 13.117 μs 已包括第一个统计 kernel 的 11.7695 μs，以及第二个合并 kernel 的 1.3473 μs。
 512 份统计各处理 16384 个元素，R tile=2048，每份循环 8 次。
@@ -312,34 +429,46 @@ GPU 的 13.117 μs 已包括第一个统计 kernel 的 11.7695 μs，以及第�
 | 位置 | 已有行为 |
 | --- | --- |
 | `ir.py:2627`、`:2642` | `WelfordReduction.create` 调用 `Reduction.num_splits`；split>1 时进入多阶段规约 |
-| `ir.py:2726` | 按 ceil(R/split) 建立每份规约，产生 mean、m2、count 三个中间结果 |
+| `ir.py:2726–2747` | 令 `L=ceil(R/split)`，将 split 变为输出轴，产生 mean、m2、count 三个部分统计 buffer |
 | `ir.py:2762` | 创建第二阶段 `welford_combine`，读取部分统计并合并 |
-| `ir.py:2702` | 不能整除时通过 combine 和 mask 处理尾部，使无效输入不计入 count |
+| `ir.py:2702–2724` | 非整除时第一阶段也改为 `welford_combine`，令有效输入的 count=1，padding 的 count=0 |
 
-NPU 的 `torch_npu/_inductor/ir.py:85` 替换了 `Reduction.num_splits`，所以适配入口可以复用。
-当前实现需要配套解决以下问题，源码位置相对 `torch_npu/_inductor/`：
+NPU 在 `torch_npu/_inductor/ir.py:85` 替换了 `Reduction.num_splits`，可以复用上游的两阶段 IR。
+第一版只覆盖**静态、连续、M=1 的大 FP32 规约**，不按用例名或特定 shape 特判：
 
-1. `ir.py:48` 排除了 `welford_reduce` 和 `welford_combine`。
-   建议先为本例这种静态 M=1、大 R 的第一阶段开启拆分，最终合并先保持 split=1。
-   `ir.py:9` 的现有策略只取大于 1 的规约轴长的最小值；分块数量还需要结合每份工作量、
-   NPU 核数和合并开销验证，不能直接固定为 GPU 的 512。
-2. `codegen/triton.py:4546` 的 persistent 分支中，`:4745` 对 `welford_combine` 明确抛错。
-   persistent 在这里指不通过循环分多轮处理规约轴的代码路径。
-   循环路径的 `:4238` 已有 combine 状态更新，但不能据此认为所有合并模式都已支持。
-   需要补齐 persistent 分支，或显式选择循环路径并验证；当前未运行放开 split 后的编译实验。
-3. 循环路径最终在 `codegen/triton.py:4256` 调用 NPU 的 `welford` helper。
-   `runtime/triton_helpers.py:138` 把中心化状态转成原始平方和再相减，存在下节已实测的精度问题。
-   分块实现需要稳定合并 mean/m2/count；m2 是中心化平方差和，count 是各块有效元素数。
-   尾块长度不同时，不能直接平均各块的方差，上游的 mask 和 count 语义需要保留。
+1. **第一阶段：生成部分统计。** 保留 `config.split_reductions` 和后端能力门控，只为满足条件的
+   `welford_reduce` 返回 `S>1`；连续性要从 lowering 的输入 layout 或实际 loader 索引确认，
+   不以 `optimization_hint` 代替静态 shape 或连续性判断。将输入映射为 `s*L + r`，
+   每份写 `(mean[s], m2[s], count[s])`。例如试 `S=128` 时，`L=65536`，若 R tile 仍是 8192，
+   每份只需 8 轮统计。`S` 是部分统计数量，不等于物理 block 数；应结合每个 program 打包几份、
+   设备核数和合并开销试 `S=64/128/256`，不照搬 CUDA 的 512。
+   当前 `lowering.py:649` 只标记最终 `(mean, m2)` 为同组。在分块 IR 中还要检查第一阶段三个
+   sibling 输出能否共用一个统计 kernel；必要时在 `realize` 后用 `choices.py:9` 的机制标记三份输出，
+   避免为了写 count 再扫描原输入。
+2. **第二阶段：只合并部分统计。** 对 `welford_combine` 保持 `split=1`；
+   第一阶段已有 `S` 个输出，也不会再次拆同一份。若同时解除两个 Welford 类型的限制并直接复用
+   当前的 `min(axis_length)`（`ir.py:9`），最终 M=1、R=S 的合并会再次返回 S，递归创建同样的规约。
+   NPU `codegen/triton.py:4745` 在 persistent 分支（R 不分多轮）明确拒绝 `welford_combine`；
+   要补齐该分支，或先对这条小规模合并明确选择循环路径（`:4238–4258`）并验证生成代码。
+3. **两阶段都要稳定合并。** m2 是中心化平方差和，count 是有效元素数。
+   对两个非空部分统计 A、B，使用 `d=mean_B-mean_A`、`n=n_A+n_B`、
+   `mean=mean_A+d*(n_B/n)`、`m2=m2_A+m2_B+d²*n_A*(n_B/n)`，count=0 的部分为单位元，
+   全空时不做除法。第二阶段可先用显式小规模循环验证；不能假设 tuple `tl.reduce` 在目标模式可用。
+   第一阶段各 lane 的合并也要稳定：若只能用单输入 reduce，可取任一有效均值 `a` 为锚点，
+   用 `d_i=mean_i-a`、`u=sum(count_i*d_i)/sum(count_i)` 得到 mean=`a+u`，
+   再算 `m2=sum(m2_i+count_i*(d_i-u)²)`（剔除 count=0 的 lane），而不是原始矩相减。
+   最终仍按原 lowering 的 `max(R-correction, 0)` 归一化 m2，本例是 `m2 / R`。
+   可先放行整除的 split；扩展到非整除时，沿用上游的 count/mask 语义，padding 不能算成真实的 0 值样本。
 
-第二阶段仍调用 `WelfordReduction.create`，因此拆分策略还需要明确终止条件。
-不能把两个 Welford 类型从排除列表删除后直接复用 `min(axis_length)`：
-对于 M=1、R=S 的合并阶段，这会再次返回 split=S，最终又创建相同的 R=S 合并。
-这是源码调用关系能推导出的递归问题；尚未作为运行时失败进行复现。
-初步方案让最终合并返回 split=1，可明确结束拆分。
+**验收。** 生成代码应有并行的部分统计和只读部分 buffer 的合并两阶段，
+不再是 Block Num=1 扫整张输入，也不应重复扫描输入来计算 count。
+固定 Welford 及其稳定合并实现对照 split=1 与 split>1，记录两个阶段各自的 grid、tile、设备时间；
+对原样例和大均值小方差输入校验 `sum(count)=R`、mean/var 的 FP64 参考和非有限值数。
+尾块支持补齐前先验证非整除不拆，补齐后对非整除样例做同样的精度检查。
+小 R、动态 shape、不满足连续性条件或关闭 `split_reductions` 时应保持原拆分策略。
 
-28.875 μs 属于关闭 Welford 后的四次 kernel 路径，尚无 NPU 分块 Welford 的实测耗时。
-验证拆分收益时应保持 Welford 开启，对比 split=1 与 split>1，记录各阶段时间、grid、tile 和精度。
+这是适配方案，未修改或实测 NPU 分块 Welford；28.875 μs 是关闭 Welford 后的四次 kernel 路径，
+不是两阶段 Welford 的结果。
 
 ## tail_block：大均值下的实际精度失败
 
@@ -399,21 +528,8 @@ new_m2 = total_sum_x2 - total_weight * new_mean * new_mean
 NPU 当前 M>1 直接返回 split=1。这个代码差异说明现有策略不能覆盖 GPU 的选择范围，
 但尚不能证明 NPU 上这些场景都应拆分；需要针对实际核数、tile 和合并成本验证。
 
-BatchNorm 两项已选择 `simt_only`，状态更新分别循环 98、25 轮。
-同 tile、同编译模式的关闭对照分别从 68.562、123.223 μs 增至 80.558、135.527 μs，
-所以这两项已有 Welford 开启路径较快的证据，仍慢于 eager 的部分要继续定位循环和输出实现。
-尚未做固定配置的 SIMT/SIMD 对照，不能将差距直接判定为缺少 SIMD 能力。
-
-后续验证应分别回答以下问题，避免将功能修复与调度变化的收益混为一项：
-
-| 验证目标 | 对照方式 | 需要记录的结果 |
-| --- | --- | --- |
-| 分块是否消除单 program 长循环 | Welford 始终开启，比较 split=1 与 split>1 | 分块和合并各自耗时、program 数、tile、完整精度 |
-| 合并是否正确且稳定 | 覆盖原 full_reduction、非整除长度、大均值小方差输入 | mean/var 的 FP64 对照、有效 count、非有限值数 |
-| persistent 与循环合并是否可用 | 明确选中两种 codegen 路径，检查生成代码 | 编译与运行结果、两种路径的精度和耗时 |
-| tile 或融合是否贡献收益 | 固定统计算法，每次只改变一个可控制的配置 | 实际选中配置、阶段耗时；融合验证还需调度证据 |
-
-上述是适配和实验方案，当前文档仍记录原分支实测，没有声称这些能力已经补齐。
+分块和稳定合并的验收见 [`num_splits` 方案](#npu-welford-split)；
+融合、编译模式和后端优化的固定配置对照见[性能归因](#npu-perf-attribution)。
 GPU 实现收益及其归因边界见[GPU 证据汇总](welford-large-reduction-cuda-performance.md#gpu-benefit-evidence)。
 
 ## 用例设计与“减少遍历”的准确含义
@@ -435,7 +551,7 @@ GPU 实现收益及其归因边界见[GPU 证据汇总](welford-large-reduction-
 “减少统计输入遍历”有源码依据，但比较对象需要明确。
 PyTorch `cf30153…` 的 `torch/_inductor/lowering.py:7053` 先求 mean，
 再计算 `(x-mean)**2` 并 sum；`var_mean_welford_` 则生成一次 mean/m2/count 规约。
-NPU 对应代码为 `lowering.py:566` 与 `:606`，开关选择位于 `:655`。
+NPU 对应代码为 `lowering.py:567` 与 `:606`，开关选择位于 `:667–672`。
 两步统计的第二阶段依赖第一阶段的 mean；Welford 有机会减少一次重新扫描。
 
 当前 tail_block 的实际生成代码给出了具体例子：关闭时三次输入 load 循环，
@@ -450,5 +566,5 @@ CUDA eager 的 full_reduction 本身就使用 Welford：
 它不能当作“两步统计”的对照。上游 12 项的实际默认路径和 eager 证据见
 [GPU 文档](welford-large-reduction-cuda-performance.md)。
 
-当前优先级应是修正统计汇总、修复 tail_block 的稳定合并、支持 full_reduction 的并行拆分，
-再按各项生成代码检查 tiling 与融合。本文只归档验证与分析，不包含后端算法修复。
+性能表已按正确口径复算。实现侧优先修正原脚本的汇总、修复稳定合并、接通 full_reduction 的并行拆分，
+再按各项生成代码检查 tiling 与融合。本文只记录已有实测与适配方案，未修改脚本或后端实现。
