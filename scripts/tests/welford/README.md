@@ -6,11 +6,12 @@
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
 [A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)
-记录同样 12 项、Welford 关闭对照、实际计时修正与 tail_block 的精度检查。
+记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
 
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
+| `test_welford_norm_ori.py` | 支持手动切换 Welford 的 NPU 测试，按有效 forward 数汇总设备耗时 |
 | `test_welford_norm_perf_cuda.py` | 12 个固定场景的 CUDA 版本，复用 `scripts/tools/cuda_profiler.py` |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
@@ -58,6 +59,25 @@ layernorm layernorm_large rmsnorm rmsnorm_large
 batchnorm batchnorm_large groupnorm groupnorm_large
 instancenorm instancenorm_large full_reduction tail_block
 ```
+
+### 用 `test_welford_norm_ori.py` 运行 10 个固定用例
+
+在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
+文件开头只保留一组开关赋值。开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
+采集 eager 和开启数据。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，
+单独采集关闭数据。每次切换后启动新的 pytest 进程。
+
+```bash
+test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
+export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
+python -m pytest -q -s "$test_file" \
+    -k 'TC_LN_PERF_ or TC_BN_PERF_ or TC_GN_PERF_ or TC_IN_PERF_ or TC_FULL_PERF_ or TC_TAIL_PERF_'
+```
+
+选择式覆盖四类 Norm 各两项、全规约和尾块。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
+开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
+
+### 核验入口输出
 
 每次必须使用全新的输出目录。需要 Welford 关闭的诊断对照时，增加 `--welford off`；
 脚本会显式设置实际使用的 `torch_npu._inductor.config.enable_welford`。
