@@ -4,8 +4,8 @@ Run from a working directory outside the repository, on a selected idle device:
     ASCEND_RT_VISIBLE_DEVICES=3 python <repo>/scripts/tests/welford/run_welford_norm_audit.py \
         --case full_reduction --output-dir <outside-repo>/full_reduction
 
-The original test's profiler, iteration count and Avg Time calculation are preserved.
-This wrapper records the CSV rows as well as sum(Total Time)/10 and kernel_details/10.
+Device time is the sum of the operator Total Time divided by the profiler's active forwards.
+This wrapper also records the raw statistics and kernel details for timing audits.
 It collects outputs after each profiler has stopped, so correctness checks are not timed.
 --welford off is an optional diagnostic control using the actual torch_npu config.
 Each invocation must use a fresh output directory; compile/debug artifacts stay there.
@@ -46,7 +46,7 @@ def read_csv(path):
         return reader.fieldnames, list(reader)
 
 
-def profile_evidence(directory):
+def profile_evidence(directory, active_forwards):
     stats_files = list(Path(directory).rglob("op_statistic.csv"))
     kernel_files = list(Path(directory).rglob("kernel_details.csv"))
     if len(stats_files) != 1 or len(kernel_files) != 1:
@@ -54,6 +54,7 @@ def profile_evidence(directory):
     stat_headers, stats = read_csv(stats_files[0])
     kernel_headers, kernels = read_csv(kernel_files[0])
     total = sum(float(row["Total Time(us)"]) for row in stats)
+    device_time_us = total / active_forwards
     kernel_total = sum(float(row["Duration(us)"]) for row in kernels)
     trace_files = list(Path(directory).rglob("trace_view.json"))
     steps = []
@@ -67,10 +68,11 @@ def profile_evidence(directory):
         "kernel_headers": kernel_headers,
         "kernel_count": len(kernels),
         "kernel_total_us": kernel_total,
+        "device_time_us": device_time_us,
         "sum_avg_us": sum(float(row["Avg Time(us)"]) for row in stats),
-        "sum_total_per_forward_us": total / 10,
-        "kernel_total_per_forward_us": kernel_total / 10,
-        "scheduled_active_forwards": 10,
+        "sum_total_per_forward_us": device_time_us,
+        "kernel_total_per_forward_us": kernel_total / active_forwards,
+        "scheduled_active_forwards": active_forwards,
         "profiler_steps": steps,
         "statistics_path": str(stats_files[0]),
         "kernel_path": str(kernel_files[0]),
@@ -145,7 +147,7 @@ def main():
     def run_profiler(forward, values, prof_dir, num_iters=16):
         result = original_profile(forward, values, prof_dir, num_iters)
         backend = "eager" if Path(prof_dir).name.startswith("prof_eager_") else "inductor"
-        report["profiles"][backend] = profile_evidence(prof_dir)
+        report["profiles"][backend] = profile_evidence(prof_dir, module.PROFILE_ACTIVE)
         # One untimed call obtains output values from this exact compiled callable.
         value = forward(*values)
         torch.npu.synchronize()

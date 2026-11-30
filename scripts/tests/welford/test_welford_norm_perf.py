@@ -9,7 +9,7 @@
 #             + 66 个 norm.py 集成 LayerNorm-family 参数化场景 (用例定义已内置)
 #   测试场景: Norm 类算子 eager vs inductor 性能对比
 #             使用 torch_npu.profiler 采集 op_statistic.csv,
-#             按 Avg Time(us) (G列) 汇总对比性能.
+#             按设备 Total Time(us) 之和除以采集的 forward 次数对比性能.
 #             TORCHINDUCTOR_ENABLE_WELFORD 全程开启 (导入前设置)
 #   适用平台: Ascend NPU (A5)
 #   对应PR: https://gitcode.com/Ascend/pytorch/pull/49828
@@ -30,11 +30,13 @@ import glob
 import shutil
 import atexit
 from datetime import datetime
+from math import isfinite
 from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
 
 EPSILON = 1e-6
+PROFILE_ACTIVE = 10
 
 # 劣化验收阈值: 开启welford的inductor 相比 eager 耗时不超过 eager 的 105%
 WELFORD_DEGRADE_THRESHOLD = 5.0  # percent
@@ -139,7 +141,7 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         profile_memory=False,
         with_stack=False,
         schedule=torch_npu.profiler.schedule(
-            wait=1, warmup=1, active=10, repeat=1, skip_first=1
+            wait=1, warmup=1, active=PROFILE_ACTIVE, repeat=1, skip_first=1
         ),
         with_flops=False,
         with_modules=False,
@@ -155,11 +157,7 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
 
 
 def parse_op_statistic(prof_dir):
-    """
-    解析 profiler 输出的 op_statistic.csv 文件.
-    G列 = Avg Time(us) (索引6, 0-based).
-    Returns: (total_avg_time, op_details)
-    """
+    """读取 op_statistic.csv，返回每次 forward 的设备耗时及逐算子统计。"""
     csv_pattern = os.path.join(prof_dir, "**", "ASCEND_PROFILER_OUTPUT", "op_statistic.csv")
     csv_files = glob.glob(csv_pattern, recursive=True)
     if not csv_files:
@@ -168,37 +166,36 @@ def parse_op_statistic(prof_dir):
         raise FileNotFoundError(f"op_statistic.csv not found under {prof_dir}")
 
     csv_file = csv_files[0]
-    total_avg_time = 0.0
     op_details = []
 
-    with open(csv_file, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        next(reader)  # 跳过表头
-        for row in reader:
-            if len(row) < 7:
-                continue
-            op_type = row[1]
-            count = int(row[3])
-            total_time = float(row[4])
-            avg_time = float(row[6])
-            ratio = float(row[8])
-            total_avg_time += avg_time
+    with open(csv_file, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            count = int(row["Count"])
+            total_time = float(row["Total Time(us)"])
+            if count <= 0:
+                raise ValueError(f"Invalid Count for {row['OP Type']} in {csv_file}: {count}")
+            if total_time < 0 or not isfinite(total_time):
+                raise ValueError(f"Invalid Total Time(us) for {row['OP Type']} in {csv_file}: {total_time}")
             op_details.append({
-                "op_type": op_type,
+                "op_type": row["OP Type"],
                 "count": count,
                 "total_time_us": total_time,
-                "avg_time_us": avg_time,
-                "ratio_pct": ratio,
+                "avg_time_us": total_time / count,
+                "ratio_pct": float(row["Ratio(%)"]),
             })
 
-    return total_avg_time, op_details
+    # 某个算子在一次 forward 内可能调用多次，各行的 Count 不能作为 forward 次数。
+    device_time_us = sum(op["total_time_us"] for op in op_details) / PROFILE_ACTIVE
+    if device_time_us <= 0:
+        raise ValueError(f"No positive device time in {csv_file}")
+    return device_time_us, op_details
 
 
 def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     """
     公共性能对比流程: eager vs 开启welford的inductor, profiler 采集 + 5% 劣化断言.
 
-    1. 分别采集 eager / 开启 welford 的 inductor 性能数据, 按 G列 Avg Time(us) 汇总.
+    1. 分别采集 eager / 开启 welford 的 inductor 性能数据，使用每次 forward 的设备耗时。
     2. 验收: 开启 welford 的 inductor 相比 eager 不劣化 — 耗时 <= eager × (1 + 5%).
     3. 结果记录到 _PERF_RESULTS, 进程退出时输出 CSV (rnumel 缺省由 shape 推断).
     """
@@ -223,44 +220,43 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
 
     eager_prof_dir = os.path.join(_RESULT_DIR, f"prof_eager_{tag}")
     run_profiler(eager_fn, args, eager_prof_dir)
-    eager_avg_time, eager_ops = parse_op_statistic(eager_prof_dir)
+    eager_device_us, eager_ops = parse_op_statistic(eager_prof_dir)
 
     on_prof_dir = os.path.join(_RESULT_DIR, f"prof_welford_on_{tag}")
     run_profiler(compiled_on, args, on_prof_dir)
-    on_avg_time, on_ops = parse_op_statistic(on_prof_dir)
+    on_device_us, on_ops = parse_op_statistic(on_prof_dir)
 
     # 打印详细性能数据
     print(f"\n[{tag}] dtype={dtype}, shape={shape}")
     print(f"  === Eager 算子统计 (共 {len(eager_ops)} 个算子) ===")
     for op in eager_ops:
         print(f"    {op['op_type']:50s} count={op['count']:3d}  "
-              f"avg={op['avg_time_us']:.3f}us  total={op['total_time_us']:.3f}us  "
+              f"avg_per_call={op['avg_time_us']:.3f}us  total={op['total_time_us']:.3f}us  "
               f"ratio={op['ratio_pct']:.3f}%")
-    print(f"  Eager 总 Avg Time: {eager_avg_time:.3f} us")
+    print(f"  Eager 设备耗时: {eager_device_us:.3f} us/forward")
 
     print(f"  === Inductor 开启 welford 算子统计 (共 {len(on_ops)} 个算子) ===")
     for op in on_ops:
         print(f"    {op['op_type']:50s} count={op['count']:3d}  "
-              f"avg={op['avg_time_us']:.3f}us  total={op['total_time_us']:.3f}us  "
+              f"avg_per_call={op['avg_time_us']:.3f}us  total={op['total_time_us']:.3f}us  "
               f"ratio={op['ratio_pct']:.3f}%")
-    print(f"  Inductor(welford on) 总 Avg Time: {on_avg_time:.3f} us")
+    print(f"  Inductor(welford on) 设备耗时: {on_device_us:.3f} us/forward")
 
-    # 性能对比 (按 G列 Avg Time 汇总): inductor 相比 eager 的劣化比例
-    degrade = (on_avg_time - eager_avg_time) / eager_avg_time * 100
+    degrade = (on_device_us - eager_device_us) / eager_device_us * 100
     print(f"  Welford-inductor degrade vs eager: {degrade:.1f}% "
-          f"(eager={eager_avg_time:.3f}us, on={on_avg_time:.3f}us, "
+          f"(eager={eager_device_us:.3f}us, on={on_device_us:.3f}us, "
           f"require <= {WELFORD_DEGRADE_THRESHOLD}%)")
 
     # 记录到结果表 (性能比值 = eager/inductor × 100, >100% inductor 优化, <100% 劣化)
     if rnumel is None:
         rnumel = _extract_rnumel(shape)
-    _PERF_RESULTS.append((tag, rnumel, on_avg_time, eager_avg_time))
+    _PERF_RESULTS.append((tag, rnumel, on_device_us, eager_device_us))
 
     # 验收标准: 开启 welford 的 inductor 相比 eager 不劣化 (劣化 <= 5%)
-    assert on_avg_time <= eager_avg_time * (1 + WELFORD_DEGRADE_THRESHOLD / 100.0), (
+    assert on_device_us <= eager_device_us * (1 + WELFORD_DEGRADE_THRESHOLD / 100.0), (
         f"Inductor(welford on) performance regression vs eager ({tag}): "
         f"degrade={degrade:.1f}% (require <= {WELFORD_DEGRADE_THRESHOLD}%), "
-        f"eager={eager_avg_time:.3f}us, inductor_on={on_avg_time:.3f}us"
+        f"eager={eager_device_us:.3f}us, inductor_on={on_device_us:.3f}us"
     )
 
 

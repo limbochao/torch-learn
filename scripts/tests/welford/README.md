@@ -62,17 +62,18 @@ instancenorm instancenorm_large full_reduction tail_block
 每次必须使用全新的输出目录。需要 Welford 关闭的诊断对照时，增加 `--welford off`；
 脚本会显式设置实际使用的 `torch_npu._inductor.config.enable_welford`。
 
-核验入口保留原始 profiler、预热次数、输入构造和 Avg Time 汇总逻辑，
-将原始性能回归断言作为结果记录，避免因一项慢于 eager 而丢失证据。
-`audit.json` 包含每条统计的 Count、Total、Avg、版本、输入 stride 和精度结果。
+NPU 的最终设备耗时为 `sum(Total Time(us)) / active forward 次数`，当前采集 10 次 forward。
+每类算子的单次调用均值为该行的 `Total Time(us) / Count`。一类算子每个 forward 调用多次时，
+这些调用的耗时都计入设备总耗时。控制台、`perf_summary.csv` 和 5% 性能断言使用同一公式。
+
+核验入口将性能断言的结果记录在 `audit.json`，其中 `device_time_us` 为每次 forward 的设备耗时，
+同时保留原始 Count、Total、Avg 和精度证据。
 普通输入使用 `rtol=1e-4, atol=1e-5` 比较 compiled 与 eager；
 `tail_block` 额外对完整输入分块计算 FP64 CPU 参考，分别检查两条路径，
 使用显式压力用例容差 `rtol=1e-3, atol=5e-3`。精度检查不在计时范围内。
 
-`kernel_total_per_forward_us` 记录的是原始 kernel 明细总和除以 10。
-解释该字段前需核对明细行数与统计表的 Count；原始明细可能与统计表的采集边界不同。
-判断当前用例是否有 Avg 汇总漏计，应检查该用例的实际 Count 和 Total，
-不能仅凭统计方式推断某项数据有误。
+`kernel_total_per_forward_us` 记录原始 kernel 明细总和除以 active forward 次数，供核对采集边界。
+明细行数可能多于统计表的 Count，最终结果以 `op_statistic.csv` 的 Total 为准。
 
 输出目录还包含生成代码、编译缓存和 profiler 原始数据。这些产物应保留在仓库外；
 仓库只归档最终结果表和分析文档。精度不通过会记录在 `audit.json`，
