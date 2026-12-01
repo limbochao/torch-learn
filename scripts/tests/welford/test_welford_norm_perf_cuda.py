@@ -131,7 +131,7 @@ def check_outputs(tag, args, eager_output, compiled_output):
     # 同时校验 eager 和 compiled，避免把 eager 的误差当成正确答案。
     # 使用显式压力用例容差；它比普通随机输入宽松，不表示两条路径逐位一致。
     # 分块校验全部行，限制 FP64 临时张量的显存占用；该过程不计入 profile。
-    x, weight, bias = args
+    x, weight, bias = (arg.cpu() for arg in args)
     width = x.shape[-1]
     rows = x.reshape(-1, width)
     eager_rows = eager_output.reshape(-1, width)
@@ -180,17 +180,13 @@ def profile_forward(forward, args, output_dir):
     return total_us / PROFILE_ACTIVE, len(records) / PROFILE_ACTIVE
 
 
-def run_perf_compare(perf_run, tag, forward, args, rnumel):
-    assert rnumel > 4096
+def run_perf_compare(perf_run, tag, forward, args, rnumel, *, check=check_outputs, group_count_from_input=True):
+    assert rnumel > 0
     torch._dynamo.reset()
     try:
         # fullgraph=True 让 graph break 明确报错；禁止悄悄退回 eager 后仍标为 compiled。
         compiled = torch.compile(forward, backend="inductor", fullgraph=True, dynamic=False)
         with torch.no_grad():
-            eager_output = forward(*args)
-            compiled_output = compiled(*args)
-            check_outputs(tag, args, eager_output, compiled_output)
-            del eager_output, compiled_output
             for _ in range(WARMUP_ITERS):
                 forward(*args)
                 compiled(*args)
@@ -201,9 +197,10 @@ def run_perf_compare(perf_run, tag, forward, args, rnumel):
             inductor_us, inductor_kernels = profile_forward(compiled, args, case_dir / "inductor")
 
         x = args[0]
+        groups = x.numel() // rnumel if group_count_from_input else None
         ratio = eager_us / inductor_us * 100
         perf_run["rows"].append((
-            tag, str(tuple(x.shape)), str(x.dtype), x.numel() // rnumel, rnumel,
+            tag, str(tuple(x.shape)), str(x.dtype), groups, rnumel,
             f"{inductor_us:.3f}", f"{eager_us:.3f}", f"{ratio:.2f}",
             inductor_kernels, eager_kernels, PROFILE_ACTIVE,
         ))
@@ -212,9 +209,16 @@ def run_perf_compare(perf_run, tag, forward, args, rnumel):
             writer = csv.writer(stream)
             writer.writerow(SUMMARY_COLUMNS)
             writer.writerows(perf_run["rows"])
-        print(f"\n[{tag}] shape={tuple(x.shape)}, M={x.numel() // rnumel}, R={rnumel}")
+        print(f"\n[{tag}] shape={tuple(x.shape)}, M={groups}, R={rnumel}")
         print(f"  eager={eager_us:.3f} us, inductor={inductor_us:.3f} us, eager/inductor={ratio:.2f}%")
         print(f"  kernels/forward: eager={eager_kernels:g}, inductor={inductor_kernels:g}")
+
+        # 将输出逐次传回 CPU，避免在 GPU 上同时保留两份整图输出。
+        with torch.no_grad():
+            copy_output = torch.utils._pytree.tree_map_only
+            eager_output = copy_output(torch.Tensor, torch.Tensor.cpu, forward(*args))
+            compiled_output = copy_output(torch.Tensor, torch.Tensor.cpu, compiled(*args))
+            check(tag, args, eager_output, compiled_output)
 
         threshold = perf_run["threshold"]
         if threshold is not None:

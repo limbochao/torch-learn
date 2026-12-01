@@ -25,14 +25,12 @@ os.environ.setdefault("TORCHINDUCTOR_ENABLE_WELFORD", "0")
 
 import pytest
 import torch
-import torch_npu
 import csv
 import glob
 import shutil
 import atexit
 from datetime import datetime
 from math import isfinite
-from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
 
@@ -54,7 +52,6 @@ WELFORD_DEGRADE_THRESHOLD = 5.0  # percent
 
 _RESULT_DIR = os.path.join(
     os.getcwd(), f"result_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-os.makedirs(_RESULT_DIR, exist_ok=True)
 
 # 每条记录: (用例名, 规约轴长度, welford开关, inductor耗时us, eager耗时us)
 _PERF_RESULTS = []
@@ -107,6 +104,8 @@ atexit.register(_write_perf_summary_csv)
 
 def skip_if_no_npu():
     """如果没有 NPU 则跳过测试."""
+    import torch_npu  # noqa: F401  # registers torch.npu
+
     if not torch.npu.is_available():
         pytest.skip("NPU is not available")
 
@@ -116,6 +115,8 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
     使用 torch_npu.profiler 采集性能数据.
     复刻 modelA 的 profiler 配置: wait=1, warmup=1, active=10, repeat=1, skip_first=1.
     """
+    from torch_npu import profiler
+
     wait, warmup, skip_first = 1, 1, 1
     first_active_step = skip_first + wait + warmup
     last_active_step = first_active_step + _PROF_ACTIVE_ITERS
@@ -126,20 +127,20 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         shutil.rmtree(prof_dir)
     os.makedirs(prof_dir, exist_ok=True)
 
-    experimental_config = torch_npu.profiler._ExperimentalConfig(
-        aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-        profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+    experimental_config = profiler._ExperimentalConfig(
+        aic_metrics=profiler.AiCMetrics.PipeUtilization,
+        profiler_level=profiler.ProfilerLevel.Level1,
         l2_cache=False,
         data_simplification=False,
     )
 
-    with torch_npu.profiler.profile(
-        activities=[torch_npu.profiler.ProfilerActivity.NPU],
-        on_trace_ready=tensorboard_trace_handler(prof_dir),
+    with profiler.profile(
+        activities=[profiler.ProfilerActivity.NPU],
+        on_trace_ready=profiler.tensorboard_trace_handler(prof_dir),
         record_shapes=False,
         profile_memory=False,
         with_stack=False,
-        schedule=torch_npu.profiler.schedule(
+        schedule=profiler.schedule(
             wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
         ),
         with_flops=False,
