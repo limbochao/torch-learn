@@ -1,18 +1,21 @@
 # 大规约 Norm 性能用例
 
-本目录保留原始 NPU 脚本，并提供同样 12 个固定场景的 CUDA 测试和 NPU 结果核验入口。
+本目录保留原始 NPU 脚本，并提供固定场景、集成用例的 CUDA 对照和 NPU 结果核验入口。
 这里关注的 12 个固定场景均为连续 FP32 输入，`R > 4096`，只测试 forward。
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
 [A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)
 记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
+[Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
+记录多轴 mask 修复与 75 个固定和集成用例的 A5、RTX 4090 对照。
 
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
 | `test_welford_norm_ori.py` | 支持手动切换 Welford 的 NPU 测试，按有效 forward 数汇总设备耗时 |
 | `test_welford_norm_perf_cuda.py` | 12 个固定场景的 CUDA 版本，复用 `scripts/tools/cuda_profiler.py` |
+| `test_welford_norm_matrix_cuda.py` | 直接复用原始脚本中 65 个集成用例的 forward 和输入构造 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
 两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
@@ -26,6 +29,16 @@
 ```bash
 python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py
 ```
+
+运行 Welford 全量对照，覆盖 10 个固定场景和 65 个集成用例。
+
+```bash
+python -m pytest -q -s \
+    scripts/tests/welford/test_welford_norm_perf_cuda.py \
+    scripts/tests/welford/test_welford_norm_matrix_cuda.py -k 'not rmsnorm'
+```
+
+集成用例可能含多个归约，汇总中的 `R` 使用原始脚本的标注，`M` 留空。计时记录在精度校验前写入。
 
 仅执行全规约：
 
@@ -76,6 +89,7 @@ python -m pytest -q -s "$test_file" \
 
 选择式覆盖四类 Norm 各两项、全规约和尾块。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
 开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
+全量 Welford 复测使用 `-k 'not rmsnorm'`，保留上述固定场景和全部集成用例。
 
 ### 核验入口输出
 
