@@ -15,19 +15,13 @@
 #   对应PR: https://gitcode.com/Ascend/pytorch/pull/49828
 #   来源: test_welford_norm_matrix.py 分支2 norm 类算子精度矩阵的性能扩展
 #   框架参考: inductor_layernorm_cases/test_layernorm_npu_zj_modelA.py
-#             开关: 下方 os.environ 两行, 手动在 开启(V4=0/WELFORD=1) 与
-#             关闭(V4=1/WELFORD=0) 两组之间二选一, 每次运行只跑一个配置,
-#             CSV 每行 "welford开关" 列标注本次实际配置
+#   开关由环境变量 TORCHINDUCTOR_ENABLE_WELFORD 控制，每次运行只测一个配置。
 # ============================================================
 
-# welford 开关: 二选一, 手动注释/放开对应两行
-#   开启welford: TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0 + TORCHINDUCTOR_ENABLE_WELFORD=1
-#   关闭welford: TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1 + TORCHINDUCTOR_ENABLE_WELFORD=0
 import os
-# os.environ["TORCHINDUCTOR_ENABLE_LAYERNORM_V4"] = "0"
-# os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "1"
-os.environ["TORCHINDUCTOR_ENABLE_LAYERNORM_V4"] = "1"
-os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "0"
+
+os.environ.setdefault("TORCHINDUCTOR_ENABLE_LAYERNORM_V4", "1")
+os.environ.setdefault("TORCHINDUCTOR_ENABLE_WELFORD", "0")
 
 import pytest
 import torch
@@ -124,7 +118,8 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
     """
     wait, warmup, skip_first = 1, 1, 1
     first_active_step = skip_first + wait + warmup
-    if num_iters < first_active_step + _PROF_ACTIVE_ITERS:
+    last_active_step = first_active_step + _PROF_ACTIVE_ITERS
+    if num_iters < last_active_step:
         raise ValueError(f"num_iters={num_iters} 不足以完成 {_PROF_ACTIVE_ITERS} 次有效采集")
 
     if os.path.exists(prof_dir):
@@ -153,8 +148,8 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
     ) as prof:
         for step in range(num_iters):
             _ = fn(*args)
-            if step + 1 == first_active_step:
-                # 先等预热下发的任务完成，再切入 RECORD。
+            if step + 1 in (first_active_step, last_active_step):
+                # 采集开始前排空预热任务，停止采集前等最后一次 forward 完成。
                 torch.npu.synchronize()
             prof.step()
 
@@ -167,8 +162,8 @@ def parse_op_statistic(prof_dir):
     csv_files = glob.glob(csv_pattern, recursive=True)
     if not csv_files:
         csv_files = glob.glob(os.path.join(prof_dir, "**", "op_statistic.csv"), recursive=True)
-    if not csv_files:
-        raise FileNotFoundError(f"op_statistic.csv not found under {prof_dir}")
+    if len(csv_files) != 1:
+        raise ValueError(f"Expected one op_statistic.csv under {prof_dir}, found {len(csv_files)}")
 
     csv_file = csv_files[0]
     op_details = []
@@ -190,7 +185,18 @@ def parse_op_statistic(prof_dir):
                 "ratio_pct": float(row["Ratio(%)"]),
             })
 
-    device_time_us = sum(op["total_time_us"] for op in op_details) / _PROF_ACTIVE_ITERS
+    count = sum(op["count"] for op in op_details)
+    total_us = sum(op["total_time_us"] for op in op_details)
+    kernel_csv = os.path.join(os.path.dirname(csv_file), "kernel_details.csv")
+    with open(kernel_csv, newline="", encoding="utf-8-sig") as f:
+        kernels = list(csv.DictReader(f))
+    kernel_us = sum(float(row["Duration(us)"]) for row in kernels)
+    if count != len(kernels) or count % _PROF_ACTIVE_ITERS or abs(total_us - kernel_us) > 0.005 * _PROF_ACTIVE_ITERS:
+        raise ValueError(
+            f"Incomplete profiler window in {prof_dir}: op_statistic count={count}, "
+            f"kernel_details count={len(kernels)}, expected {_PROF_ACTIVE_ITERS} complete forwards"
+        )
+    device_time_us = total_us / _PROF_ACTIVE_ITERS
     if device_time_us <= 0:
         raise ValueError(f"No positive device time in {csv_file}")
     return device_time_us, op_details

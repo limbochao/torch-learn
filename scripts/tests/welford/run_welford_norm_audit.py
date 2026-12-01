@@ -56,6 +56,12 @@ def profile_evidence(directory, active_forwards):
     total = sum(float(row["Total Time(us)"]) for row in stats)
     device_time_us = total / active_forwards
     kernel_total = sum(float(row["Duration(us)"]) for row in kernels)
+    count = sum(int(row["Count"]) for row in stats)
+    if not count or count % active_forwards or count != len(kernels) or abs(total - kernel_total) > 0.005 * active_forwards:
+        raise RuntimeError(
+            f"Incomplete profiler window in {directory}: op_statistic count={count}, "
+            f"kernel_details count={len(kernels)}, expected {active_forwards} complete forwards"
+        )
     trace_files = list(Path(directory).rglob("trace_view.json"))
     steps = []
     if len(trace_files) == 1:
@@ -145,9 +151,17 @@ def main():
         report["effective_enable_welford"] = npu_config.enable_welford
 
     def run_profiler(forward, values, prof_dir, num_iters=16):
-        result = original_profile(forward, values, prof_dir, num_iters)
         backend = "eager" if Path(prof_dir).name.startswith("prof_eager_") else "inductor"
-        report["profiles"][backend] = profile_evidence(prof_dir, module.PROFILE_ACTIVE)
+        for attempt in range(3):
+            result = original_profile(forward, values, prof_dir, num_iters)
+            try:
+                report["profiles"][backend] = profile_evidence(prof_dir, module.PROFILE_ACTIVE)
+            except RuntimeError as error:
+                if attempt == 2:
+                    raise
+                print(f"[PROFILE RETRY] {error}", flush=True)
+            else:
+                break
         # One untimed call obtains output values from this exact compiled callable.
         value = forward(*values)
         torch.npu.synchronize()

@@ -123,6 +123,11 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
     使用 torch_npu.profiler 采集性能数据.
     复刻 modelA 的 profiler 配置: wait=1, warmup=1, active=10, repeat=1, skip_first=1.
     """
+    wait, warmup, skip_first = 1, 1, 1
+    first_active_step = skip_first + wait + warmup
+    last_active_step = first_active_step + PROFILE_ACTIVE
+    if num_iters < last_active_step:
+        raise ValueError(f"num_iters={num_iters} is too small to capture {PROFILE_ACTIVE} active forwards")
     if os.path.exists(prof_dir):
         shutil.rmtree(prof_dir)
     os.makedirs(prof_dir, exist_ok=True)
@@ -141,17 +146,17 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         profile_memory=False,
         with_stack=False,
         schedule=torch_npu.profiler.schedule(
-            wait=1, warmup=1, active=PROFILE_ACTIVE, repeat=1, skip_first=1
+            wait=wait, warmup=warmup, active=PROFILE_ACTIVE, repeat=1, skip_first=skip_first
         ),
         with_flops=False,
         with_modules=False,
         experimental_config=experimental_config,
     ) as prof:
-        prof.start()
-        for _ in range(num_iters):
+        for step in range(num_iters):
             _ = fn(*args)
+            if step + 1 in (first_active_step, last_active_step):
+                torch.npu.synchronize()
             prof.step()
-        prof.stop()
 
     return prof_dir
 
