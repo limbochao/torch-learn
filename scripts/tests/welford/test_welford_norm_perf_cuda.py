@@ -378,38 +378,35 @@ def test_TC_TAIL_PERF_001_tail_block_perf(norm_device):
 # ===========================================================================
 
 def make_forward_modelA(y0_numel, eps=EPSILON):
-    """modelA: permute(0,2,1,3) + clone + view(Y0,8,8192) + native_layer_norm([8192]).
-    规约轴已放大至>4096 (1024->8192), view 字面量同步放大 (numel 不变)."""
+    """输入 (Y0, 512, 64, 16) 经 permute、clone 和 view 后，对 (Y0, 64, 8192) 做 LayerNorm。"""
     def forward(view_9, arg9_1, arg10_1):
         permute_3 = torch.ops.aten.permute.default(view_9, [0, 2, 1, 3]); view_9 = None
         clone_6 = torch.ops.aten.clone.default(permute_3, memory_format=torch.contiguous_format); permute_3 = None
-        view_10 = torch.ops.aten.view.default(clone_6, [y0_numel, 8, 8192]); clone_6 = None
+        view_10 = torch.ops.aten.view.default(clone_6, [y0_numel, 64, 8192]); clone_6 = None
         output, _, _ = torch.ops.aten.native_layer_norm.default(view_10, [8192], arg9_1, arg10_1, eps)
         return output
     return forward
 
 
 def make_forward_modelE1(y0_numel, eps=EPSILON):
-    """modelE1: view(-1,80,64,8) + permute(0,2,1,3) + clone + view(Y0,5,8192) + native_layer_norm([8192]).
-    规约轴放大至>4096且<10000 (640->8192), 输入宽度同步 640->512, view 字面量同步 (80*512=40960=5*8192)."""
+    """将 (Y0, 80, 8192) 视为 (Y0, 1024, 80, 8)，转置后合并 1024 和 8 两维做 LayerNorm。"""
     def forward(arg0_1, arg1_1, arg2_1, arg3_1):
-        view = torch.ops.aten.view.default(arg0_1, [-1, 80, 64, 8]); arg0_1 = None
+        view = torch.ops.aten.view.default(arg0_1, [-1, 1024, 80, 8]); arg0_1 = None
         permute = torch.ops.aten.permute.default(view, [0, 2, 1, 3]); view = None
         clone = torch.ops.aten.clone.default(permute, memory_format=torch.contiguous_format); permute = None
-        view_1 = torch.ops.aten.view.default(clone, [y0_numel, 5, 8192]); clone = None
+        view_1 = torch.ops.aten.view.default(clone, [y0_numel, 80, 8192]); clone = None
         result, _, _ = torch.ops.aten.native_layer_norm.default(view_1, [8192], arg1_1, arg2_1, eps)
         return result
     return forward
 
 
 def forward_qcv3_dual_reduction(x, bmm, bias1, w1, b1, w2, b2):
-    """qcv3 dual-reduction: add+permute+add+LN1 + view+permute+reshape+LN2.
-    规约轴放大至>4096且<10000 (640->8192), view/reshape 字面量同步 (80*8192=80*64*128), 打破原模型语义."""
+    """两次 LayerNorm 间将 (512, 1024, 80, 8) 转置为 (512, 80, 1024, 8)，再合并末两维。"""
     value = torch.ops.aten.add.Tensor(bmm, bias1)
     value = torch.ops.aten.permute.default(value, [1, 0, 2])
     value = torch.ops.aten.add.Tensor(x, value)
     ln1_out, mean, rstd = torch.ops.aten.native_layer_norm.default(value, [8192], w1, b1, 1e-6)
-    transposed = ln1_out.view(512, 80, 64, 128).permute(0, 2, 1, 3).reshape(512, 80, 8192)
+    transposed = ln1_out.view(512, 1024, 80, 8).permute(0, 2, 1, 3).reshape(512, 80, 8192)
     out, _, _ = torch.ops.aten.native_layer_norm.default(transposed, [8192], w2, b2, 1e-6)
     return out, mean, rstd
 
@@ -451,11 +448,10 @@ def make_forward_cvr_add_permute(eps=1e-9):
 
 
 def make_forward_union_ln_mm(rows, eps=1e-4):
-    """union_ln_mm: native_layer_norm([8192]) + reshape + mm.
-    规约轴放大至>4096且<10000 (768->8192), mm 权重第一维同步 (输出列数 m=768 不变)."""
+    """对输入做 LayerNorm，再乘以 (768, 8192) 布局的权重转置。"""
     def forward(x, weight, bias, linear_weight):
         normalized = torch.ops.aten.native_layer_norm.default(x, [8192], weight, bias, eps)[0]
-        return torch.ops.aten.mm.default(normalized.reshape(rows, 8192), linear_weight)
+        return torch.ops.aten.mm.default(normalized.reshape(rows, 8192), linear_weight.t())
     return forward
 
 
@@ -500,17 +496,17 @@ def make_inputs_modelA(y0_numel, dtype, device_str):
     reinterpret_tensor = torch._C._dynamo.guards._reinterpret_tensor
     arg10_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)            # bias
     arg9_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)             # weight
-    buf3 = empty_strided((y0_numel, 64, 1024), (65536, 1024, 1), device=device_str.split(":")[0], dtype=dtype)
-    buf39 = reinterpret_tensor(buf3, (y0_numel, 64, 64, 16), (65536, 16, 1024, 1), 0)
+    buf3 = empty_strided((y0_numel, 64, 8192), (524288, 8192, 1), device=device_str, dtype=dtype)
+    buf39 = reinterpret_tensor(buf3, (y0_numel, 512, 64, 16), (524288, 16, 8192, 1), 0)
     return (buf39, arg9_1, arg10_1)
 
 
 def make_inputs_modelE1(y0_numel, dtype, device_str):
     """Construct modelE1 inputs: 3D tensor + weight + bias + unused tensor."""
-    arg0_1 = rand_strided((y0_numel, 80, 512), (40960, 512, 1), device=device_str, dtype=dtype)
+    arg0_1 = rand_strided((y0_numel, 80, 8192), (655360, 8192, 1), device=device_str, dtype=dtype)
     arg1_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)             # weight
     arg2_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)             # bias
-    arg3_1 = rand_strided((80, 512, 80), (40960, 80, 1), device=device_str, dtype=dtype)  # unused
+    arg3_1 = rand_strided((80, 8192, 80), (655360, 80, 1), device=device_str, dtype=dtype)  # unused
     return (arg0_1, arg1_1, arg2_1, arg3_1)
 
 
@@ -571,12 +567,12 @@ def make_inputs_cvr_add_permute(rows, aux, dtype, device_str):
 
 
 def make_inputs_union_ln_mm(rows, dtype, device_str):
-    """Construct union_ln_mm inputs: x [ROWS,1,8192] + weight/bias [8192] + linear_weight [8192,768]."""
+    """Construct union_ln_mm inputs: x [ROWS,1,8192] + weight/bias [8192] + linear_weight [768,8192]."""
     return (
         rand_strided((rows, 1, 8192), (8192, 8192, 1), device=device_str, dtype=dtype),
         rand_strided((8192,), (1,), device=device_str, dtype=dtype),
         rand_strided((8192,), (1,), device=device_str, dtype=dtype),
-        rand_strided((8192, 768), (768, 1), device=device_str, dtype=dtype),
+        rand_strided((768, 8192), (8192, 1), device=device_str, dtype=dtype),
     )
 
 
@@ -2544,31 +2540,31 @@ def make_inputs_zj_djw_multi4ln_64_1(device_str="cuda:0", seed=42):
 TEST_CASES = [
     # --- modelA series (float32, normalized_shape=[8192]) ---
     dict(name="modelA_286x64x1024", category="modelA", kind="modelA",
-         y0_numel=286, shape_str="286x64x1024", dtype=torch.float32),
+         y0_numel=286, shape_str="286x512x64x16", dtype=torch.float32),
     dict(name="modelA_bs18_18x64x1024", category="modelA", kind="modelA",
-         y0_numel=18, shape_str="18x64x1024", dtype=torch.float32),
+         y0_numel=18, shape_str="18x512x64x16", dtype=torch.float32),
     dict(name="modelA_bs36_36x64x1024", category="modelA", kind="modelA",
-         y0_numel=36, shape_str="36x64x1024", dtype=torch.float32),
+         y0_numel=36, shape_str="36x512x64x16", dtype=torch.float32),
     dict(name="modelA_bs72_72x64x1024", category="modelA", kind="modelA",
-         y0_numel=72, shape_str="72x64x1024", dtype=torch.float32),
+         y0_numel=72, shape_str="72x512x64x16", dtype=torch.float32),
     dict(name="modelA_bs143_143x64x1024", category="modelA", kind="modelA",
-         y0_numel=143, shape_str="143x64x1024", dtype=torch.float32),
+         y0_numel=143, shape_str="143x512x64x16", dtype=torch.float32),
 
     # --- modelE1 series (float16, normalized_shape=[8192]) ---
     dict(name="modelE1_381x80x640", category="modelE1", kind="modelE1",
-         y0_numel=381, shape_str="381x80x640", dtype=torch.float16),
+         y0_numel=381, shape_str="381x80x8192", dtype=torch.float16),
     dict(name="modelE1_bs24_24x80x640", category="modelE1", kind="modelE1",
-         y0_numel=24, shape_str="24x80x640", dtype=torch.float16),
+         y0_numel=24, shape_str="24x80x8192", dtype=torch.float16),
     dict(name="modelE1_bs48_48x80x640", category="modelE1", kind="modelE1",
-         y0_numel=48, shape_str="48x80x640", dtype=torch.float16),
+         y0_numel=48, shape_str="48x80x8192", dtype=torch.float16),
     dict(name="modelE1_bs96_96x80x640", category="modelE1", kind="modelE1",
-         y0_numel=96, shape_str="96x80x640", dtype=torch.float16),
+         y0_numel=96, shape_str="96x80x8192", dtype=torch.float16),
     dict(name="modelE1_bs190_190x80x640", category="modelE1", kind="modelE1",
-         y0_numel=190, shape_str="190x80x640", dtype=torch.float16),
+         y0_numel=190, shape_str="190x80x8192", dtype=torch.float16),
 
     # --- qcv3 series (float16) ---
     dict(name="qcv3_dual_reduction_512x80x640", category="qcv3_dual", kind="qcv3_dual",
-         shape_str="512x80x640", dtype=torch.float16),
+         shape_str="512x80x8192", dtype=torch.float16),
     dict(name="qcv3_hotspot_17000x512", category="qcv3_hotspot", kind="qcv3_hotspot",
          hotspot_shape=(17000, 8192), shape_str="17000x8192", dtype=torch.float16),
     dict(name="qcv3_hotspot_2192x512", category="qcv3_hotspot", kind="qcv3_hotspot",
@@ -2603,7 +2599,7 @@ TEST_CASES = [
 
     # --- zj_model cases: union_ln_mm (float16, LN + mm) ---
     dict(name="union_ln_mm_23x768", category="union_ln_mm", kind="union_ln_mm",
-         zj_rows=23, shape_str="23x768", dtype=torch.float16),
+         zj_rows=23, shape_str="23x1x8192", dtype=torch.float16),
 
     # --- zj_model cases: union_residual_ln1 (float16, residual + LN) ---
     dict(name="union_residual_ln1_23x1x768", category="union_residual_ln1", kind="union_residual_ln1",
