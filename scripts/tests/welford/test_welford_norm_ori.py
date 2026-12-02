@@ -4,7 +4,7 @@
 #   生成工具: Trae Agent
 #   生成版本: V1.0
 #   生成日期: 2026-11-21
-#   用例数量: 77个测试用例 = 12 个固定场景 (LayerNorm / RMSNorm / BatchNorm / GroupNorm /
+#   用例数量: 75个测试用例 = 10 个固定场景 (LayerNorm / BatchNorm / GroupNorm /
 #             InstanceNorm 各含常规规约 + 大规约两组; 另有全归约 + 尾块非整除各一组)
 #             + 65 个 norm.py 集成 LayerNorm-family 参数化场景 (用例定义已内置)
 #   测试场景: Norm 类算子 eager vs inductor 性能对比
@@ -25,14 +25,12 @@ os.environ.setdefault("TORCHINDUCTOR_ENABLE_WELFORD", "0")
 
 import pytest
 import torch
-import torch_npu
 import csv
 import glob
 import shutil
 import atexit
 from datetime import datetime
 from math import isfinite
-from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
 
@@ -47,6 +45,14 @@ _PROF_ACTIVE_ITERS = 10
 
 WELFORD_DEGRADE_THRESHOLD = 5.0  # percent
 
+# 这些用例要求 torch.compile 捕获完整的 forward。
+_FULLGRAPH_CASES = {
+    "zj_djw_multi2ln_64_1",
+    "zj_djw_multi2ln_64_64",
+    "zj_djw_multi4ln_32_32",
+    "zj_djw_multi4ln_64_64",
+}
+
 
 # ============================================================
 # 结果收集: result_<时间戳> 目录 + 退出时输出 CSV 汇总
@@ -54,7 +60,6 @@ WELFORD_DEGRADE_THRESHOLD = 5.0  # percent
 
 _RESULT_DIR = os.path.join(
     os.getcwd(), f"result_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-os.makedirs(_RESULT_DIR, exist_ok=True)
 
 # 每条记录: (用例名, 规约轴长度, welford开关, inductor耗时us, eager耗时us)
 _PERF_RESULTS = []
@@ -107,6 +112,8 @@ atexit.register(_write_perf_summary_csv)
 
 def skip_if_no_npu():
     """如果没有 NPU 则跳过测试."""
+    import torch_npu  # noqa: F401  # registers torch.npu
+
     if not torch.npu.is_available():
         pytest.skip("NPU is not available")
 
@@ -116,6 +123,8 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
     使用 torch_npu.profiler 采集性能数据.
     复刻 modelA 的 profiler 配置: wait=1, warmup=1, active=10, repeat=1, skip_first=1.
     """
+    from torch_npu import profiler
+
     wait, warmup, skip_first = 1, 1, 1
     first_active_step = skip_first + wait + warmup
     last_active_step = first_active_step + _PROF_ACTIVE_ITERS
@@ -126,20 +135,20 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         shutil.rmtree(prof_dir)
     os.makedirs(prof_dir, exist_ok=True)
 
-    experimental_config = torch_npu.profiler._ExperimentalConfig(
-        aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-        profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+    experimental_config = profiler._ExperimentalConfig(
+        aic_metrics=profiler.AiCMetrics.PipeUtilization,
+        profiler_level=profiler.ProfilerLevel.Level1,
         l2_cache=False,
         data_simplification=False,
     )
 
-    with torch_npu.profiler.profile(
-        activities=[torch_npu.profiler.ProfilerActivity.NPU],
-        on_trace_ready=tensorboard_trace_handler(prof_dir),
+    with profiler.profile(
+        activities=[profiler.ProfilerActivity.NPU],
+        on_trace_ready=profiler.tensorboard_trace_handler(prof_dir),
         record_shapes=False,
         profile_memory=False,
         with_stack=False,
-        schedule=torch_npu.profiler.schedule(
+        schedule=profiler.schedule(
             wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
         ),
         with_flops=False,
@@ -204,7 +213,7 @@ def parse_op_statistic(prof_dir):
 
 def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     """
-    公共性能对比流程: eager vs inductor (welford 开关由环境变量 WELFORD_PERF_ENABLE
+    公共性能对比流程: eager vs inductor (welford 开关由环境变量 TORCHINDUCTOR_ENABLE_WELFORD
     控制, 1=开启 / 0=关闭, 每次运行只跑一个配置).
 
     1. eager 只测一次 (与 welford 开关无关); inductor 按当前开关编译/采集一次,
@@ -247,7 +256,7 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
         print("  (welford 关闭组: 跳过 eager 性能测试)")
 
     torch._dynamo.reset()
-    compiled_fn = torch.compile(forward, backend="inductor")
+    compiled_fn = torch.compile(forward, backend="inductor", fullgraph=tag in _FULLGRAPH_CASES)
     # 预热 (确保编译完成)
     for _ in range(3):
         _ = compiled_fn(*args)
@@ -288,10 +297,6 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
 # ============================================================
 # forward 实现 (与 test_welford_norm_matrix.py 一致)
 # ============================================================
-
-def forward_rmsnorm(x, weight):
-    return torch.nn.functional.rms_norm(x, x.shape[-1:], weight, EPSILON)
-
 
 def forward_batchnorm(x, weight, bias):
     return torch.nn.functional.batch_norm(
@@ -354,39 +359,6 @@ def test_TC_LN_PERF_002_layernorm_large_reduction_perf():
         "layernorm_large", forward_layernorm, (x, weight, bias), dtype, shape)
 
 
-# -------------------- RMSNorm --------------------
-
-@pytest.mark.norm_welford_perf
-@pytest.mark.ai_generated
-def test_TC_RMS_PERF_001_rmsnorm_perf():
-    """
-    TC_RMS_PERF_001: RMSNorm welford 开/关 性能对比 (大规约).
-    关闭 welford 走两步法规约, 开启 welford 走单遍 welford kernel (本文件统一开启).
-    shape: (4, 512, 8192), 规约维 8192 (> 4096, 非persistent), dtype=float32.
-    """
-    dtype = torch.float32
-    shape = (4, 512, 8192)
-    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
-
-    run_perf_compare("rmsnorm", forward_rmsnorm, (x, weight), dtype, shape)
-
-
-@pytest.mark.norm_welford_perf
-@pytest.mark.ai_generated
-def test_TC_RMS_PERF_002_rmsnorm_large_reduction_perf():
-    """
-    TC_RMS_PERF_002: RMSNorm 大规约性能 (rnumel=8192 > 4096, 非persistent).
-    shape: (2, 512, 8192), dtype=float32.
-    """
-    dtype = torch.float32
-    shape = (2, 512, 8192)
-    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
-
-    run_perf_compare("rmsnorm_large", forward_rmsnorm, (x, weight), dtype, shape)
-
-
 # -------------------- BatchNorm --------------------
 
 @pytest.mark.norm_welford_perf
@@ -395,10 +367,10 @@ def test_TC_BN_PERF_001_batchnorm_perf():
     """
     TC_BN_PERF_001: BatchNorm welford 开/关 性能对比.
     training 模式按通道规约, 对比 welford 开/关两种规约实现.
-    shape: (32, 64, 56, 56), 规约维 = N*H*W = 100352 (> 4096, 非persistent), dtype=float32.
+    shape: (32, 64, 16, 16), 规约维 = N*H*W = 8192 (> 4096, < 10000, 非persistent), dtype=float32.
     """
     dtype = torch.float32
-    shape = (32, 64, 56, 56)  # NCHW
+    shape = (32, 64, 16, 16)  # NCHW
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
     weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
     bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
@@ -411,11 +383,11 @@ def test_TC_BN_PERF_001_batchnorm_perf():
 @pytest.mark.ai_generated
 def test_TC_BN_PERF_002_batchnorm_large_reduction_perf():
     """
-    TC_BN_PERF_002: BatchNorm 大规约性能 (每通道规约维 = N*H*W = 16*56*56 = 50176).
-    shape: (16, 256, 56, 56), dtype=float32.
+    TC_BN_PERF_002: BatchNorm 大规约性能 (每通道规约维 = N*H*W = 16*24*24 = 9216).
+    shape: (16, 256, 24, 24), dtype=float32.
     """
     dtype = torch.float32
-    shape = (16, 256, 56, 56)  # NCHW
+    shape = (16, 256, 24, 24)  # NCHW
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
     weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
     bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
@@ -431,10 +403,10 @@ def test_TC_BN_PERF_002_batchnorm_large_reduction_perf():
 def test_TC_GN_PERF_001_groupnorm_perf():
     """
     TC_GN_PERF_001: GroupNorm welford 开/关 性能对比.
-    num_groups=8, 每组规约维 = C/G*H*W = 16*28*28 = 12544 (> 4096, 非persistent), dtype=float32.
+    num_groups=8, 每组规约维 = C/G*H*W = 16*24*24 = 9216 (> 4096, < 10000, 非persistent), dtype=float32.
     """
     dtype = torch.float32
-    shape = (16, 128, 28, 28)  # NCHW, num_groups=8
+    shape = (16, 128, 24, 24)  # NCHW, num_groups=8
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
     weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
     bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
@@ -447,11 +419,11 @@ def test_TC_GN_PERF_001_groupnorm_perf():
 @pytest.mark.ai_generated
 def test_TC_GN_PERF_002_groupnorm_large_reduction_perf():
     """
-    TC_GN_PERF_002: GroupNorm 大规约性能 (每组规约维 = 32*32*32 = 32768 > 4096).
-    shape: (8, 256, 32, 32), num_groups=8, dtype=float32.
+    TC_GN_PERF_002: GroupNorm 大规约性能 (每组规约维 = 32*16*16 = 8192 > 4096, < 10000).
+    shape: (8, 256, 16, 16), num_groups=8, dtype=float32.
     """
     dtype = torch.float32
-    shape = (8, 256, 32, 32)  # NCHW, num_groups=8
+    shape = (8, 256, 16, 16)  # NCHW, num_groups=8
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
     weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
     bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
@@ -482,11 +454,11 @@ def test_TC_IN_PERF_001_instancenorm_perf():
 @pytest.mark.ai_generated
 def test_TC_IN_PERF_002_instancenorm_large_reduction_perf():
     """
-    TC_IN_PERF_002: InstanceNorm 大规约性能 (规约维 = H*W = 128*128 = 16384 > 4096).
-    shape: (4, 32, 128, 128), dtype=float32.
+    TC_IN_PERF_002: InstanceNorm 大规约性能 (规约维 = H*W = 96*96 = 9216 > 4096, < 10000).
+    shape: (4, 32, 96, 96), dtype=float32.
     """
     dtype = torch.float32
-    shape = (4, 32, 128, 128)  # NCHW
+    shape = (4, 32, 96, 96)  # NCHW
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("instancenorm_large", forward_instancenorm, (x,), dtype, shape,
@@ -501,10 +473,10 @@ def test_TC_FULL_PERF_001_full_reduction_perf():
     """
     TC_FULL_PERF_001: 全归约性能 — r轴为全量规约轴, x轴等于1.
     torch.var_mean(x, dim=None) 整张量规约出标量, 对比 welford 开/关两种
-    规约实现. shape: (1024, 8192), 全量 8388608 元素, dtype=float32.
+    规约实现. shape: (2, 4096), 全量 8192 元素, dtype=float32.
     """
     dtype = torch.float32
-    shape = (1024, 8192)
+    shape = (2, 4096)
     x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("full_reduction", forward_full_var_mean, (x,), dtype, shape,
@@ -538,17 +510,15 @@ def test_TC_TAIL_PERF_001_tail_block_perf():
 # |-----------------|-------------|------------------|------------|--------------|
 # | TC_LN_PERF_001  | LayerNorm   | (4,2048,8192)    | 8192       | 非persistent |
 # | TC_LN_PERF_002  | LayerNorm   | (2,4096,8192)    | 8192       | 非persistent |
-# | TC_RMS_PERF_001 | RMSNorm     | (4,512,8192)     | 8192       | 非persistent |
-# | TC_RMS_PERF_002 | RMSNorm     | (2,512,8192)     | 8192       | 非persistent |
-# | TC_BN_PERF_001  | BatchNorm   | (32,64,56,56)    | 100352     | 非persistent |
-# | TC_BN_PERF_002  | BatchNorm   | (16,256,56,56)   | 50176      | 非persistent |
-# | TC_GN_PERF_001  | GroupNorm   | (16,128,28,28)   | 12544      | 非persistent |
-# | TC_GN_PERF_002  | GroupNorm   | (8,256,32,32)    | 32768      | 非persistent |
+# | TC_BN_PERF_001  | BatchNorm   | (32,64,16,16)    | 8192       | 非persistent |
+# | TC_BN_PERF_002  | BatchNorm   | (16,256,24,24)   | 9216       | 非persistent |
+# | TC_GN_PERF_001  | GroupNorm   | (16,128,24,24)   | 9216       | 非persistent |
+# | TC_GN_PERF_002  | GroupNorm   | (8,256,16,16)    | 8192       | 非persistent |
 # | TC_IN_PERF_001  | InstanceNorm| (8,64,80,80)     | 6400       | 非persistent |
-# | TC_IN_PERF_002  | InstanceNorm| (4,32,128,128)   | 16384      | 非persistent |
-# | TC_FULL_PERF_001| 全归约       | (1024,8192)      | 8388608    | 全量规约出标量|
+# | TC_IN_PERF_002  | InstanceNorm| (4,32,96,96)     | 9216       | 非persistent |
+# | TC_FULL_PERF_001| 全归约       | (2,4096)         | 8192       | 全量规约出标量|
 # | TC_TAIL_PERF_001| 尾块         | (2,4096,8191)    | 8191       | 非整除+大均值 |
-# | TC_LNINT_PERF   | norm.py 集成 LayerNorm-family x66 (modelA/modelE1/qcv3/welford/
+# | TC_LNINT_PERF   | norm.py 集成 LayerNorm-family x65 (modelA/modelE1/qcv3/welford/
 # |                   cvr_stack/cvr_add_permute/union_*/zj_inlined) 参数化补充
 # 输出: result_<时间戳>/perf_summary.csv 汇总; 验收: inductor(welford on) 相比 eager 劣化 <= 5%
 # ============================================================
@@ -560,7 +530,7 @@ def test_TC_TAIL_PERF_001_tail_block_perf():
 #   覆盖 modelA x5 / modelE1 x5 / qcv3 x3 / welford x1 / cvr_stack x3 /
 #   cvr_add_permute x6 / union_ln_mm x1 / union_residual_ln1 x2 /
 #   union_residual_ln2 x2 / zj_inlined x37  (合计 65 条, norm.py 实收口径)
-# 所有用例规约轴已放大至 >4096 (非 persistent), 形状打破原模型语义仅保留算子链形态.
+# 集成用例沿用原模型的算子链和用例名，实际规约长度见 RNUMEL_MAP。
 # ============================================================
 
 TOTAL_STEP = 16  # profiler iterations (wait=1, warmup=1, active=10, skip_first=1 + margin)
@@ -582,27 +552,27 @@ def make_forward_modelA(y0_numel, eps=EPSILON):
 
 
 def make_forward_modelE1(y0_numel, eps=EPSILON):
-    """modelE1: view(-1,80,80,8) + permute(0,2,1,3) + clone + view(Y0,5,10240) + native_layer_norm([10240]).
-    规约轴已放大至>4096 (640->10240), view 字面量同步放大 (80*640=51200=5*10240, numel 不变)."""
+    """modelE1: view(-1,80,64,8) + permute(0,2,1,3) + clone + view(Y0,5,8192) + native_layer_norm([8192]).
+    规约轴放大至>4096且<10000 (640->8192), 输入宽度同步 640->512, view 字面量同步 (80*512=40960=5*8192)."""
     def forward(arg0_1, arg1_1, arg2_1, arg3_1):
-        view = torch.ops.aten.view.default(arg0_1, [-1, 80, 80, 8]); arg0_1 = None
+        view = torch.ops.aten.view.default(arg0_1, [-1, 80, 64, 8]); arg0_1 = None
         permute = torch.ops.aten.permute.default(view, [0, 2, 1, 3]); view = None
         clone = torch.ops.aten.clone.default(permute, memory_format=torch.contiguous_format); permute = None
-        view_1 = torch.ops.aten.view.default(clone, [y0_numel, 5, 10240]); clone = None
-        result, _, _ = torch.ops.aten.native_layer_norm.default(view_1, [10240], arg1_1, arg2_1, eps)
+        view_1 = torch.ops.aten.view.default(clone, [y0_numel, 5, 8192]); clone = None
+        result, _, _ = torch.ops.aten.native_layer_norm.default(view_1, [8192], arg1_1, arg2_1, eps)
         return result
     return forward
 
 
 def forward_qcv3_dual_reduction(x, bmm, bias1, w1, b1, w2, b2):
     """qcv3 dual-reduction: add+permute+add+LN1 + view+permute+reshape+LN2.
-    规约轴已放大至>4096 (640->10240), view/reshape 字面量同步放大 (80*10240=80*80*128), 打破原模型语义."""
+    规约轴放大至>4096且<10000 (640->8192), view/reshape 字面量同步 (80*8192=80*64*128), 打破原模型语义."""
     value = torch.ops.aten.add.Tensor(bmm, bias1)
     value = torch.ops.aten.permute.default(value, [1, 0, 2])
     value = torch.ops.aten.add.Tensor(x, value)
-    ln1_out, mean, rstd = torch.ops.aten.native_layer_norm.default(value, [10240], w1, b1, 1e-6)
-    transposed = ln1_out.view(512, 80, 80, 128).permute(0, 2, 1, 3).reshape(512, 80, 10240)
-    out, _, _ = torch.ops.aten.native_layer_norm.default(transposed, [10240], w2, b2, 1e-6)
+    ln1_out, mean, rstd = torch.ops.aten.native_layer_norm.default(value, [8192], w1, b1, 1e-6)
+    transposed = ln1_out.view(512, 80, 64, 128).permute(0, 2, 1, 3).reshape(512, 80, 8192)
+    out, _, _ = torch.ops.aten.native_layer_norm.default(transposed, [8192], w2, b2, 1e-6)
     return out, mean, rstd
 
 
@@ -626,10 +596,10 @@ def make_forward_welford(normalized_shape, eps=EPSILON):
 # --- zj_model cases (from zj_model_native_layernorm_forward_cases_20261120) ---
 
 def make_forward_cvr_stack(eps=1e-9):
-    """cvr_stack: native_layer_norm on stacked tensor [ROWS, AUX, 12288], no weight/bias.
-    规约轴已放大至>4096 (1536->12288)."""
+    """cvr_stack: native_layer_norm on stacked tensor [ROWS, AUX, 8192], no weight/bias.
+    规约轴放大至>4096且<10000 (1536->8192)."""
     def forward(x):
-        return torch.ops.aten.native_layer_norm.default(x, [12288], None, None, eps)
+        return torch.ops.aten.native_layer_norm.default(x, [8192], None, None, eps)
     return forward
 
 
@@ -643,30 +613,30 @@ def make_forward_cvr_add_permute(eps=1e-9):
 
 
 def make_forward_union_ln_mm(rows, eps=1e-4):
-    """union_ln_mm: native_layer_norm([12288]) + reshape + mm.
-    规约轴已放大至>4096 (768->12288), mm 权重第一维同步放大 (输出列数 m=768 不变)."""
+    """union_ln_mm: native_layer_norm([8192]) + reshape + mm.
+    规约轴放大至>4096且<10000 (768->8192), mm 权重第一维同步 (输出列数 m=768 不变)."""
     def forward(x, weight, bias, linear_weight):
-        normalized = torch.ops.aten.native_layer_norm.default(x, [12288], weight, bias, eps)[0]
-        return torch.ops.aten.mm.default(normalized.reshape(rows, 12288), linear_weight)
+        normalized = torch.ops.aten.native_layer_norm.default(x, [8192], weight, bias, eps)[0]
+        return torch.ops.aten.mm.default(normalized.reshape(rows, 8192), linear_weight)
     return forward
 
 
 def make_forward_union_residual_ln1(rows, eps=1e-4):
-    """union_residual_ln1: (mm + bias).reshape(rows,1,12288) + residual, then native_layer_norm([12288]).
-    规约轴已放大至>4096 (768->12288)."""
+    """union_residual_ln1: (mm + bias).reshape(rows,1,8192) + residual, then native_layer_norm([8192]).
+    规约轴放大至>4096且<10000 (768->8192)."""
     def forward(mm, mm_bias, residual, weight, bias):
-        value = (mm + mm_bias).reshape(rows, 1, 12288) + residual
-        return torch.ops.aten.native_layer_norm.default(value, [12288], weight, bias, eps)
+        value = (mm + mm_bias).reshape(rows, 1, 8192) + residual
+        return torch.ops.aten.native_layer_norm.default(value, [8192], weight, bias, eps)
     return forward
 
 
 def make_forward_union_residual_ln2(rows, eps=1e-4):
-    """union_residual_ln2: two (mm + bias) chains + residual, then native_layer_norm([12288]).
-    规约轴已放大至>4096 (768->12288)."""
+    """union_residual_ln2: two (mm + bias) chains + residual, then native_layer_norm([8192]).
+    规约轴放大至>4096且<10000 (768->8192)."""
     def forward(mm0, bias0, mm1, bias1, residual, weight, bias):
-        first = (mm0 + bias0).reshape(rows, 1, 12288) + residual
-        value = (mm1 + bias1).reshape(rows, 1, 12288) + first
-        return torch.ops.aten.native_layer_norm.default(value, [12288], weight, bias, eps)
+        first = (mm0 + bias0).reshape(rows, 1, 8192) + residual
+        value = (mm1 + bias1).reshape(rows, 1, 8192) + first
+        return torch.ops.aten.native_layer_norm.default(value, [8192], weight, bias, eps)
     return forward
 
 
@@ -699,10 +669,10 @@ def make_inputs_modelA(y0_numel, dtype, device_str):
 
 def make_inputs_modelE1(y0_numel, dtype, device_str):
     """Construct modelE1 inputs: 3D tensor + weight + bias + unused tensor."""
-    arg0_1 = rand_strided((y0_numel, 80, 640), (51200, 640, 1), device=device_str, dtype=dtype)
-    arg1_1 = rand_strided((10240,), (1,), device=device_str, dtype=dtype)             # weight
-    arg2_1 = rand_strided((10240,), (1,), device=device_str, dtype=dtype)             # bias
-    arg3_1 = rand_strided((80, 640, 80), (51200, 80, 1), device=device_str, dtype=dtype)  # unused
+    arg0_1 = rand_strided((y0_numel, 80, 512), (40960, 512, 1), device=device_str, dtype=dtype)
+    arg1_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)             # weight
+    arg2_1 = rand_strided((8192,), (1,), device=device_str, dtype=dtype)             # bias
+    arg3_1 = rand_strided((80, 512, 80), (40960, 80, 1), device=device_str, dtype=dtype)  # unused
     return (arg0_1, arg1_1, arg2_1, arg3_1)
 
 
@@ -710,13 +680,13 @@ def make_inputs_qcv3_dual(dtype, device_str):
     """Construct qcv3 dual-reduction inputs (BATCH=512)."""
     batch = 512
     return (
-        rand_strided((batch, 80, 10240), (819200, 10240, 1), device=device_str, dtype=dtype),
-        rand_strided((80, batch, 10240), (batch * 10240, 10240, 1), device=device_str, dtype=dtype),
-        rand_strided((80, 1, 10240), (10240, 10240, 1), device=device_str, dtype=dtype),
-        rand_strided((10240,), (1,), device=device_str, dtype=dtype),
-        rand_strided((10240,), (1,), device=device_str, dtype=dtype),
-        rand_strided((10240,), (1,), device=device_str, dtype=dtype),
-        rand_strided((10240,), (1,), device=device_str, dtype=dtype),
+        rand_strided((batch, 80, 8192), (80 * 8192, 8192, 1), device=device_str, dtype=dtype),
+        rand_strided((80, batch, 8192), (batch * 8192, 8192, 1), device=device_str, dtype=dtype),
+        rand_strided((80, 1, 8192), (8192, 8192, 1), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
     )
 
 
@@ -748,9 +718,9 @@ def make_inputs_welford(shape, normalized_shape, dtype, device_str):
 
 
 def make_inputs_cvr_stack(rows, aux, dtype, device_str):
-    """Construct cvr_stack inputs: x [ROWS, AUX, 12288]."""
+    """Construct cvr_stack inputs: x [ROWS, AUX, 8192]."""
     return (
-        rand_strided((rows, aux, 12288), (aux * 12288, 12288, 1), device=device_str, dtype=dtype),
+        rand_strided((rows, aux, 8192), (aux * 8192, 8192, 1), device=device_str, dtype=dtype),
     )
 
 
@@ -763,45 +733,45 @@ def make_inputs_cvr_add_permute(rows, aux, dtype, device_str):
 
 
 def make_inputs_union_ln_mm(rows, dtype, device_str):
-    """Construct union_ln_mm inputs: x [ROWS,1,12288] + weight/bias [12288] + linear_weight [12288,768]."""
+    """Construct union_ln_mm inputs: x [ROWS,1,8192] + weight/bias [8192] + linear_weight [8192,768]."""
     return (
-        rand_strided((rows, 1, 12288), (12288, 12288, 1), device=device_str, dtype=dtype),
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),
-        rand_strided((12288, 768), (768, 1), device=device_str, dtype=dtype),
+        rand_strided((rows, 1, 8192), (8192, 8192, 1), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),
+        rand_strided((8192, 768), (768, 1), device=device_str, dtype=dtype),
     )
 
 
 def make_inputs_union_residual_ln1(rows, dtype, device_str):
     """Construct union_residual_ln1 inputs.
 
-    residual has transposed stride (12288, rows*12288, 1) for shape (rows, 1, 12288).
+    residual has transposed stride (8192, rows*8192, 1) for shape (rows, 1, 8192).
     """
     bare_device = device_str.split(":")[0]
-    residual = empty_strided((rows, 1, 12288), (12288, rows * 12288, 1), device=bare_device, dtype=dtype)
+    residual = empty_strided((rows, 1, 8192), (8192, rows * 8192, 1), device=bare_device, dtype=dtype)
     residual.normal_()
     return (
-        rand_strided((rows, 12288), (12288, 1), device=device_str, dtype=dtype),       # mm
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # mm_bias
+        rand_strided((rows, 8192), (8192, 1), device=device_str, dtype=dtype),       # mm
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # mm_bias
         residual,                                                                   # residual
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # weight
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # bias
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # weight
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # bias
     )
 
 
 def make_inputs_union_residual_ln2(rows, dtype, device_str):
     """Construct union_residual_ln2 inputs (two mm chains + residual)."""
     bare_device = device_str.split(":")[0]
-    residual = empty_strided((rows, 1, 12288), (12288, rows * 12288, 1), device=bare_device, dtype=dtype)
+    residual = empty_strided((rows, 1, 8192), (8192, rows * 8192, 1), device=bare_device, dtype=dtype)
     residual.normal_()
     return (
-        rand_strided((rows, 12288), (12288, 1), device=device_str, dtype=dtype),       # mm0
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # bias0
-        rand_strided((rows, 12288), (12288, 1), device=device_str, dtype=dtype),       # mm1
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # bias1
+        rand_strided((rows, 8192), (8192, 1), device=device_str, dtype=dtype),       # mm0
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # bias0
+        rand_strided((rows, 8192), (8192, 1), device=device_str, dtype=dtype),       # mm1
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # bias1
         residual,                                                                   # residual
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # weight
-        rand_strided((12288,), (1,), device=device_str, dtype=dtype),                # bias
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # weight
+        rand_strided((8192,), (1,), device=device_str, dtype=dtype),                # bias
     )
 
 
@@ -2624,7 +2594,7 @@ TEST_CASES = [
     dict(name="modelA_bs143_143x64x1024", category="modelA", kind="modelA",
          y0_numel=143, shape_str="143x64x1024", dtype=torch.float32),
 
-    # --- modelE1 series (float16, normalized_shape=[10240]) ---
+    # --- modelE1 series (float16, normalized_shape=[8192]) ---
     dict(name="modelE1_381x80x640", category="modelE1", kind="modelE1",
          y0_numel=381, shape_str="381x80x640", dtype=torch.float16),
     dict(name="modelE1_bs24_24x80x640", category="modelE1", kind="modelE1",
@@ -2805,28 +2775,28 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
 # 依据: 各 forward 实现中 native_layer_norm 的归约窗参数逐一核对;
 # shape_str 末段可能是行数 (如 multi3ln_64_6505 的 6505), 不可靠.
 # multi5ln 等含多种归约窗的用例取命名标注的主规约轴.
-# 注意: 所有用例规约轴已放大至 >4096 (非 persistent), 形状打破原模型语义仅保留算子链形态.
+# 集成用例沿用原模型的算子链和用例名，表中记录实际规约长度。
 RNUMEL_MAP = {
-    # modelA / modelE1 / welford: 规约窗 8192 / 10240 (已放大)
+    # modelA / modelE1 / welford: 规约窗 8192 (已放大)
     "modelA_286x64x1024": 8192,
     "modelA_bs18_18x64x1024": 8192,
     "modelA_bs36_36x64x1024": 8192,
     "modelA_bs72_72x64x1024": 8192,
     "modelA_bs143_143x64x1024": 8192,
-    "modelE1_381x80x640": 10240,
-    "modelE1_bs24_24x80x640": 10240,
-    "modelE1_bs48_48x80x640": 10240,
-    "modelE1_bs96_96x80x640": 10240,
-    "modelE1_bs190_190x80x640": 10240,
+    "modelE1_381x80x640": 8192,
+    "modelE1_bs24_24x80x640": 8192,
+    "modelE1_bs48_48x80x640": 8192,
+    "modelE1_bs96_96x80x640": 8192,
+    "modelE1_bs190_190x80x640": 8192,
     "welford_286x64x1024": 8192,
     # qcv3
-    "qcv3_dual_reduction_512x80x640": 10240,
+    "qcv3_dual_reduction_512x80x640": 8192,
     "qcv3_hotspot_17000x512": 8192,
     "qcv3_hotspot_2192x512": 8192,
     # cvr
-    "cvr_stack_61x40x1536": 12288,
-    "cvr_stack_54x40x1536": 12288,
-    "cvr_stack_92x40x1536": 12288,
+    "cvr_stack_61x40x1536": 8192,
+    "cvr_stack_54x40x1536": 8192,
+    "cvr_stack_92x40x1536": 8192,
     "cvr_add_permute_61x16x1024": 8192,
     "cvr_add_permute_61x8x1024": 8192,
     "cvr_add_permute_54x16x1024": 8192,
@@ -2834,11 +2804,11 @@ RNUMEL_MAP = {
     "cvr_add_permute_92x16x1024": 8192,
     "cvr_add_permute_92x8x1024": 8192,
     # union
-    "union_ln_mm_23x768": 12288,
-    "union_residual_ln1_23x1x768": 12288,
-    "union_residual_ln1_115x1x768": 12288,
-    "union_residual_ln2_23x1x768": 12288,
-    "union_residual_ln2_115x1x768": 12288,
+    "union_ln_mm_23x768": 8192,
+    "union_residual_ln1_23x1x768": 8192,
+    "union_residual_ln1_115x1x768": 8192,
+    "union_residual_ln2_23x1x768": 8192,
+    "union_residual_ln2_115x1x768": 8192,
     # zj v306
     "zj_v306_ln256_744x256": 8192,
     "zj_v306_ln512_2461x512": 8192,

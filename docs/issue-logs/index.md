@@ -19,6 +19,18 @@ title: 问题定位日志
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>
   <span class="tl-badge">Welford</span>
+  <span class="tl-badge">NPU / GPU</span>
+</div>
+
+### [Welford 多轴 mask 修复与 A5、RTX 4090 性能复测](codegen/welford-norm-matrix-performance.html)
+
+记录长表达式来源与共享 mask 修复，汇总原始 Welford 用例的 A5、RTX 4090 对照及劣化用例逐项分析。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Welford</span>
   <span class="tl-badge">NPU</span>
 </div>
 

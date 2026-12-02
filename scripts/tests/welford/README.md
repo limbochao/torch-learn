@@ -1,46 +1,56 @@
 # 大规约 Norm 性能用例
 
-本目录保留原始 NPU 脚本，并提供同样 12 个固定场景的 CUDA 测试和 NPU 结果核验入口。
-这里关注的 12 个固定场景均为连续 FP32 输入，`R > 4096`，只测试 forward。
+当前 NPU 性能标准和对应的 CUDA 脚本各有 75 个 forward 用例，包括 10 个固定 FP32 场景和 65 个集成 LayerNorm 场景。固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
 [A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)
 记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
+[Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
+记录此前测试尺寸下的 A5 与 RTX 4090 对照。
 
 | 文件 | 用途 |
 | --- | --- |
+| `test_welford_norm_matrix.py` | CUDA 和 NPU 共用的 Norm 精度矩阵，对比 Inductor 与 eager |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
-| `test_welford_norm_ori.py` | 支持手动切换 Welford 的 NPU 测试，按有效 forward 数汇总设备耗时 |
-| `test_welford_norm_perf_cuda.py` | 12 个固定场景的 CUDA 版本，复用 `scripts/tools/cuda_profiler.py` |
+| `test_welford_norm_ori.py` | 当前 NPU 性能标准，75 项，支持 Welford 开关对照 |
+| `test_welford_norm_perf_cuda.py` | 对应的 CUDA 性能脚本，独立运行相同的 75 项用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
-两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
-仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
+新版两个固定 LayerNorm 都有 8192 行、每行归约 8192 个元素。modelE1、qcv3 dual、cvr_stack 和 union 系列的 LayerNorm 宽度统一为 8192。用例名保留原始模型标识，实际输入形状和归约长度以构造函数及汇总表为准。
+
+四个 DJW 用例在两端都启用 `fullgraph=True`，分别是 `zj_djw_multi2ln_64_1`、`zj_djw_multi2ln_64_64`、`zj_djw_multi4ln_32_32`、`zj_djw_multi4ln_64_64`。
+
+## 精度矩阵
+
+在安装了 CUDA 版 PyTorch、Triton 和 pytest 的 GPU 环境中，从仓库根目录运行。
+
+```bash
+WELFORD_TEST_DEVICE=cuda python -m pytest -q scripts/tests/welford/test_welford_norm_matrix.py
+```
+
+默认按 CUDA、NPU 的顺序选择可用设备。使用 `WELFORD_TEST_DEVICE=npu` 可指定 NPU，脚本会开启 NPU 的 Welford 配置。
+CUDA 使用上游 Inductor 的归约策略。配置检查 `TC_ENV_001` 仅在 NPU 执行，CUDA BF16 用例需要设备原生支持 BF16。
 
 ## CUDA
 
-需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。先选择空闲 GPU，
-再从仓库根目录串行执行：
+需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。选择空闲 GPU 后，在仓库根目录执行以下命令。
+测试在仓库旁的临时目录运行 75 项，覆盖 10 个固定场景和 65 个集成用例。
 
 ```bash
-python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py
+(
+    test_file="$PWD/scripts/tests/welford/test_welford_norm_perf_cuda.py"
+    run_dir=$(mktemp -d "$PWD/../welford-norm.XXXXXX") || exit
+    cd "$run_dir" || exit
+    python -m pytest -q -s "$test_file"
+)
 ```
 
-仅执行全规约：
+CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志和汇总列记录为 `默认`。
+仅执行全规约时改用 `-k full_reduction`。只运行 10 个固定场景时使用 `-k 'not TC_LNINT_PERF_'`。
 
-```bash
-python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k full_reduction
-```
-
-默认输出位于系统临时目录下的 `welford_norm_perf_cuda/`，可用 `WELFORD_CUDA_OUTPUT_DIR`
-指定仓库外目录。输出包含每项的 Chrome trace、kernel 明细、按 kernel 分组的统计、
-`run_info.json` 和 `perf_summary.csv`。
-
-计时为 active 阶段 CUDA kernel 总 duration 除以 10 次 forward，不包括 CPU 提交和 memcpy。
-默认校验精度与采集有效性；需要原始脚本的 5% 性能门槛时，设置
-`WELFORD_CUDA_MAX_DEGRADE_PCT=5`。CUDA 路径使用上游 Inductor 默认策略，
-不设置 NPU 的 Welford 开关，也不将 `R > 4096` 视为 CUDA 非 persistent 的判定条件。
+两端都在当前目录的 `result_*/` 下按相同的列写 `perf_summary.csv`，逐算子日志使用相同的字段。
+CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，计时为 10 次有效 forward 的平均设备耗时。
 
 ## NPU 单项核验
 
@@ -60,21 +70,21 @@ batchnorm batchnorm_large groupnorm groupnorm_large
 instancenorm instancenorm_large full_reduction tail_block
 ```
 
-### 用 `test_welford_norm_ori.py` 运行 10 个固定用例
+### 运行当前 NPU 性能标准
 
 在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
-文件开头只保留一组开关赋值。开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
+开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
 采集 eager 和开启数据。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，
 单独采集关闭数据。每次切换后启动新的 pytest 进程。
 
 ```bash
 test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
+export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
 export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
-python -m pytest -q -s "$test_file" \
-    -k 'TC_LN_PERF_ or TC_BN_PERF_ or TC_GN_PERF_ or TC_IN_PERF_ or TC_FULL_PERF_ or TC_TAIL_PERF_'
+python -m pytest -q -s "$test_file"
 ```
 
-选择式覆盖四类 Norm 各两项、全规约和尾块。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
+默认执行全部 75 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
 开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
 
 ### 核验入口输出
