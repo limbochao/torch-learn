@@ -1,25 +1,25 @@
 # 大规约 Norm 性能用例
 
-本目录保留原始 NPU 脚本，并提供固定场景、集成用例的 CUDA 对照和 NPU 结果核验入口。
-这里关注的 12 个固定场景均为连续 FP32 输入，`R > 4096`，只测试 forward。
+当前 NPU 性能标准和对应的 CUDA 脚本各有 75 个 forward 用例，包括 10 个固定 FP32 场景和 65 个集成 LayerNorm 场景。固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
 [A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)
 记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
 [Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
-记录多轴 mask 修复与 75 个固定和集成用例的 A5、RTX 4090 对照。
+记录此前测试尺寸下的 A5 与 RTX 4090 对照。
 
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_matrix.py` | CUDA 和 NPU 共用的 Norm 精度矩阵，对比 Inductor 与 eager |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
-| `test_welford_norm_ori.py` | NPU 测试，支持 Welford 开关对照 |
-| `test_welford_norm_perf_cuda.py` | CUDA 测试，独立运行相同的 77 项用例 |
+| `test_welford_norm_ori.py` | 当前 NPU 性能标准，75 项，支持 Welford 开关对照 |
+| `test_welford_norm_perf_cuda.py` | 对应的 CUDA 性能脚本，独立运行相同的 75 项用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
-两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
-仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
+新版两个固定 LayerNorm 都有 8192 行、每行归约 8192 个元素。modelE1、qcv3 dual、cvr_stack 和 union 系列的 LayerNorm 宽度统一为 8192。用例名保留原始模型标识，实际输入形状和归约长度以构造函数及汇总表为准。
+
+四个 DJW 用例在两端都启用 `fullgraph=True`，分别是 `zj_djw_multi2ln_64_1`、`zj_djw_multi2ln_64_64`、`zj_djw_multi4ln_32_32`、`zj_djw_multi4ln_64_64`。
 
 ## 精度矩阵
 
@@ -42,12 +42,12 @@ CUDA 使用上游 Inductor 的归约策略。配置检查 `TC_ENV_001` 仅在 NP
     test_file="$PWD/scripts/tests/welford/test_welford_norm_perf_cuda.py"
     run_dir=$(mktemp -d "$PWD/../welford-norm.XXXXXX") || exit
     cd "$run_dir" || exit
-    python -m pytest -q -s "$test_file" -k 'not rmsnorm'
+    python -m pytest -q -s "$test_file"
 )
 ```
 
 CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志和汇总列记录为 `默认`。
-仅执行全规约时改用 `-k full_reduction`。只运行 12 个固定场景时改用 `-k 'not TC_LNINT_PERF_'`，其中包含两个 RMSNorm。
+仅执行全规约时改用 `-k full_reduction`。只运行 10 个固定场景时使用 `-k 'not TC_LNINT_PERF_'`。
 
 两端都在当前目录的 `result_*/` 下按相同的列写 `perf_summary.csv`，逐算子日志使用相同的字段。
 CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，计时为 10 次有效 forward 的平均设备耗时。
@@ -70,7 +70,7 @@ batchnorm batchnorm_large groupnorm groupnorm_large
 instancenorm instancenorm_large full_reduction tail_block
 ```
 
-### 用 `test_welford_norm_ori.py` 运行 10 个固定用例
+### 运行当前 NPU 性能标准
 
 在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
 开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
@@ -81,13 +81,11 @@ instancenorm instancenorm_large full_reduction tail_block
 test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
 export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
 export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
-python -m pytest -q -s "$test_file" \
-    -k 'TC_LN_PERF_ or TC_BN_PERF_ or TC_GN_PERF_ or TC_IN_PERF_ or TC_FULL_PERF_ or TC_TAIL_PERF_'
+python -m pytest -q -s "$test_file"
 ```
 
-选择式覆盖四类 Norm 各两项、全规约和尾块。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
+默认执行全部 75 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
 开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
-全量 Welford 复测使用 `-k 'not rmsnorm'`，保留上述固定场景和全部集成用例。
 
 ### 核验入口输出
 
