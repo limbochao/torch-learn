@@ -1,7 +1,7 @@
-"""12 个 R > 4096 的 CUDA norm / var_mean 性能用例，对应同目录 NPU 文件的固定场景。
+"""CUDA norm / var_mean 性能对照，覆盖 12 个固定场景和 65 个集成用例。
 
-从 torch-learn 仓库根目录串行运行（需要 CUDA PyTorch、Triton、pytest）：
-    python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py
+从 torch-learn 仓库根目录串行运行 75 个 Welford 用例（需要 CUDA PyTorch、Triton、pytest）：
+    python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k 'not rmsnorm'
 只运行全规约：
     python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k full_reduction
 
@@ -51,6 +51,8 @@ from tools.cuda_profiler import CudaProfileParser, TorchCudaProfiler
 
 
 torch = pytest.importorskip("torch", minversion="2.4")
+
+from test_welford_norm_ori import RNUMEL_MAP, TEST_CASES, build_forward_and_inputs
 
 EPSILON = 1e-6
 WARMUP_ITERS = 10
@@ -148,6 +150,10 @@ def check_outputs(tag, args, eager_output, compiled_output):
                 result[start:start + 128], reference, rtol=1e-3, atol=5e-3, equal_nan=False,
                 msg=lambda message, label=label: f"tail_block {label} vs FP64 reference: {message}",
             )
+
+
+def check_integrated_outputs(_tag, _args, eager_output, compiled_output):
+    torch.testing.assert_close(compiled_output, eager_output)
 
 
 def profile_forward(forward, args, output_dir):
@@ -326,3 +332,14 @@ def test_TC_TAIL_PERF_001_tail_block_perf(perf_run):
     shape = (2, 4096, 8191)
     args = make_inputs(perf_run, shape, affine_size=shape[-1], with_bias=True, large_mean=True)
     run_perf_compare(perf_run, "tail_block", forward_layernorm, args, rnumel=shape[-1])
+
+
+@pytest.mark.parametrize("case", TEST_CASES, ids=lambda case: case["name"])
+def test_integrated_welford_cuda(perf_run, case):
+    torch.manual_seed(0)
+    name = case["name"]
+    forward, args = build_forward_and_inputs(case, str(perf_run["device"]))
+    run_perf_compare(
+        perf_run, name, forward, args, RNUMEL_MAP[name],
+        check=check_integrated_outputs, group_count_from_input=False,
+    )

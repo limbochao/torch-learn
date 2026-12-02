@@ -7,7 +7,7 @@ title: Welford 多轴 mask 修复与 A5、RTX 4090 性能复测
 2026 年 12 月 2 日复测覆盖原始脚本中的 10 个固定场景和 65 个集成场景。RMSNorm 的两项平方和归约从本轮筛除。
 A5 测量当前 `perf/welford-dev`，RTX 4090 用同一组 forward 和输入构造运行上游 PyTorch Inductor。
 [NPU 用例](../../../scripts/tests/welford/test_welford_norm_ori.py) ·
-[CUDA 集成用例](../../../scripts/tests/welford/test_welford_norm_matrix_cuda.py)
+[CUDA 测试入口](../../../scripts/tests/welford/test_welford_norm_perf_cuda.py)
 
 **A5 取得 75 项有效计时，39 项达到各自 eager 的 95%，36 项低于阈值。**
 RTX 4090 取得 70 项有效计时，其中 20 项严格精度断言失败。另 5 项用原始形状启动独立进程后仍触发 OOM，
@@ -285,7 +285,5 @@ python -m pytest -q -s <repo>/scripts/tests/welford/test_welford_norm_ori.py -k 
 在 RTX 4090 环境使用同一组用例。需要测试单项时，将 `-k 'not rmsnorm'` 换成目标用例的名称。
 
 ```bash
-python -m pytest -q -s \
-    scripts/tests/welford/test_welford_norm_perf_cuda.py \
-    scripts/tests/welford/test_welford_norm_matrix_cuda.py -k 'not rmsnorm'
+python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k 'not rmsnorm'
 ```

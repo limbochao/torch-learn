@@ -14,8 +14,7 @@
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
 | `test_welford_norm_ori.py` | 支持手动切换 Welford 的 NPU 测试，按有效 forward 数汇总设备耗时 |
-| `test_welford_norm_perf_cuda.py` | 12 个固定场景的 CUDA 版本，复用 `scripts/tools/cuda_profiler.py` |
-| `test_welford_norm_matrix_cuda.py` | 直接复用原始脚本中 65 个集成用例的 forward 和输入构造 |
+| `test_welford_norm_perf_cuda.py` | CUDA 统一入口，覆盖 12 个固定场景和原始脚本的 65 个集成用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
 两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
@@ -23,22 +22,15 @@
 
 ## CUDA
 
-需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。先选择空闲 GPU，
-再从仓库根目录串行执行：
+需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。先选择空闲 GPU，再从仓库根目录串行运行
+75 个 Welford 用例，覆盖 10 个固定场景和 65 个集成用例。
 
 ```bash
-python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py
-```
-
-运行 Welford 全量对照，覆盖 10 个固定场景和 65 个集成用例。
-
-```bash
-python -m pytest -q -s \
-    scripts/tests/welford/test_welford_norm_perf_cuda.py \
-    scripts/tests/welford/test_welford_norm_matrix_cuda.py -k 'not rmsnorm'
+python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k 'not rmsnorm'
 ```
 
 集成用例可能含多个归约，汇总中的 `R` 使用原始脚本的标注，`M` 留空。计时记录在精度校验前写入。
+仅运行 12 个固定场景时，改用 `-k 'not test_integrated_welford_cuda'`，其中包括两个 RMSNorm 对照。
 
 仅执行全规约：
 
