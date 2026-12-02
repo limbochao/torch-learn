@@ -13,39 +13,37 @@
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
-| `test_welford_norm_ori.py` | 支持手动切换 Welford 的 NPU 测试，按有效 forward 数汇总设备耗时 |
-| `test_welford_norm_perf_cuda.py` | CUDA 统一入口，覆盖 12 个固定场景和原始脚本的 65 个集成用例 |
+| `test_welford_norm_ori.py` | NPU 入口，定义两端共用的用例、编译参数和性能日志 |
+| `test_welford_norm_perf_cuda.py` | CUDA 入口，直接收集 `test_welford_norm_ori.py` 中的用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
 两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
 仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
 
-## CUDA
+## CUDA 与 NPU 对照
 
-需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。先选择空闲 GPU，再从仓库根目录串行运行
-75 个 Welford 用例，覆盖 10 个固定场景和 65 个集成用例。
-
-```bash
-python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k 'not rmsnorm'
-```
-
-集成用例可能含多个归约，汇总中的 `R` 使用原始脚本的标注，`M` 留空。计时记录在精度校验前写入。
-仅运行 12 个固定场景时，改用 `-k 'not test_integrated_welford_cuda'`，其中包括两个 RMSNorm 对照。
-
-仅执行全规约：
+需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。选择空闲 GPU 后，在仓库根目录执行以下命令。
+测试在仓库旁的临时目录运行 75 项，覆盖 10 个固定场景和 65 个集成用例。NPU 使用相同的参数，将入口换成
+`test_welford_norm_ori.py`。
 
 ```bash
-python -m pytest -q -s scripts/tests/welford/test_welford_norm_perf_cuda.py -k full_reduction
+(
+    test_file="$PWD/scripts/tests/welford/test_welford_norm_perf_cuda.py"
+    run_dir=$(mktemp -d "$PWD/../welford-norm.XXXXXX") || exit
+    cd "$run_dir" || exit
+    export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
+    export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
+    export TORCH_COMPILE_DEBUG=1 TRITON_STORE_BINARY_ONLY=0
+    python -m pytest -q -s "$test_file" -k 'not rmsnorm'
+)
 ```
 
-默认输出位于系统临时目录下的 `welford_norm_perf_cuda/`，可用 `WELFORD_CUDA_OUTPUT_DIR`
-指定仓库外目录。输出包含每项的 Chrome trace、kernel 明细、按 kernel 分组的统计、
-`run_info.json` 和 `perf_summary.csv`。
+两端共用输入构造、`torch.compile(forward, backend="inductor")`、预热次数、采集窗口和 5% 性能断言。
+`TORCHINDUCTOR_ENABLE_WELFORD=1` 选择脚本的 eager 对照组，CUDA 使用上游 Inductor 的默认策略。
+仅执行全规约时改用 `-k full_reduction`。只运行 12 个固定场景时改用 `-k 'not TC_LNINT_PERF_'`，其中包含两个 RMSNorm。
 
-计时为 active 阶段 CUDA kernel 总 duration 除以 10 次 forward，不包括 CPU 提交和 memcpy。
-默认校验精度与采集有效性；需要原始脚本的 5% 性能门槛时，设置
-`WELFORD_CUDA_MAX_DEGRADE_PCT=5`。CUDA 路径使用上游 Inductor 默认策略，
-不设置 NPU 的 Welford 开关，也不将 `R > 4096` 视为 CUDA 非 persistent 的判定条件。
+两端都在当前目录的 `result_*/` 下写 `perf_summary.csv`。CUDA 将 Chrome trace 中的 kernel 时间汇总为
+`op_statistic.csv` 和 `kernel_details.csv`，共用 NPU 的读表和打印逻辑。计时为 10 次有效 forward 的平均设备耗时。
 
 ## NPU 单项核验
 
@@ -68,7 +66,7 @@ instancenorm instancenorm_large full_reduction tail_block
 ### 用 `test_welford_norm_ori.py` 运行 10 个固定用例
 
 在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
-文件开头只保留一组开关赋值。开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
+开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
 采集 eager 和开启数据。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，
 单独采集关闭数据。每次切换后启动新的 pytest 进程。
 
