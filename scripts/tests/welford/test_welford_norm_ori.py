@@ -8,10 +8,10 @@
 #             InstanceNorm 各含常规规约 + 大规约两组; 另有全归约 + 尾块非整除各一组)
 #             + 65 个 norm.py 集成 LayerNorm-family 参数化场景 (用例定义已内置)
 #   测试场景: Norm 类算子 eager vs inductor 性能对比
-#             使用对应设备的 profiler 采集 op_statistic.csv,
+#             使用 torch_npu.profiler 采集 op_statistic.csv,
 #             按 Total Time(us) 求和再除以 active 次数(10) 汇总对比性能.
 #             welford 开关环境变量在导入前设置 (见下方开关说明)
-#   适用平台: Ascend NPU (A5)、CUDA
+#   适用平台: Ascend NPU (A5)
 #   对应PR: https://gitcode.com/Ascend/pytorch/pull/49828
 #   来源: test_welford_norm_matrix.py 分支2 norm 类算子精度矩阵的性能扩展
 #   框架参考: inductor_layernorm_cases/test_layernorm_npu_zj_modelA.py
@@ -29,11 +29,8 @@ import csv
 import glob
 import shutil
 import atexit
-import sys
-from collections import defaultdict
 from datetime import datetime
 from math import isfinite
-from pathlib import Path
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
 
@@ -113,64 +110,13 @@ def skip_if_no_npu():
         pytest.skip("NPU is not available")
 
 
-@pytest.fixture(scope="module")
-def norm_device():
-    skip_if_no_npu()
-    torch.npu.set_device(0)
-    return "npu:0"
-
-
-def _npu_profiler(prof_dir, schedule):
+def run_profiler(fn, args, prof_dir, num_iters=16):
+    """
+    使用 torch_npu.profiler 采集性能数据.
+    复刻 modelA 的 profiler 配置: wait=1, warmup=1, active=10, repeat=1, skip_first=1.
+    """
     from torch_npu import profiler
 
-    experimental_config = profiler._ExperimentalConfig(
-        aic_metrics=profiler.AiCMetrics.PipeUtilization,
-        profiler_level=profiler.ProfilerLevel.Level1,
-        l2_cache=False,
-        data_simplification=False,
-    )
-
-    return profiler.profile(
-        activities=[profiler.ProfilerActivity.NPU],
-        on_trace_ready=profiler.tensorboard_trace_handler(prof_dir),
-        record_shapes=False,
-        profile_memory=False,
-        with_stack=False,
-        schedule=profiler.schedule(**schedule),
-        with_flops=False,
-        with_modules=False,
-        experimental_config=experimental_config,
-    )
-
-
-def _write_cuda_statistics(prof_dir, kernels):
-    if not kernels or any(not isfinite(kernel.duration) or kernel.duration < 0 for kernel in kernels):
-        raise ValueError(f"Missing or invalid CUDA kernel durations in {prof_dir}")
-
-    durations_by_name = defaultdict(list)
-    for kernel in kernels:
-        durations_by_name[kernel.kernel_name].append(kernel.duration)
-    totals = {name: sum(durations) for name, durations in durations_by_name.items()}
-    total_us = sum(totals.values())
-    if total_us <= 0:
-        raise ValueError(f"No positive device time in {prof_dir}")
-
-    with open(os.path.join(prof_dir, "kernel_details.csv"), "w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("Name", "Duration(us)", "Grid", "Block"))
-        writer.writerows((kernel.kernel_name, kernel.duration, kernel.grid, kernel.block) for kernel in kernels)
-
-    with open(os.path.join(prof_dir, "op_statistic.csv"), "w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("OP Type", "Count", "Total Time(us)", "Avg Time(us)", "Ratio(%)"))
-        for name in sorted(totals, key=totals.get, reverse=True):
-            count = len(durations_by_name[name])
-            elapsed = totals[name]
-            writer.writerow((name, count, elapsed, elapsed / count, elapsed / total_us * 100))
-
-
-def run_profiler(fn, args, prof_dir, num_iters=16):
-    """按相同的采集窗口记录设备 kernel 耗时。"""
     wait, warmup, skip_first = 1, 1, 1
     first_active_step = skip_first + wait + warmup
     last_active_step = first_active_step + _PROF_ACTIVE_ITERS
@@ -181,34 +127,32 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         shutil.rmtree(prof_dir)
     os.makedirs(prof_dir, exist_ok=True)
 
-    device = args[0].device
-    synchronize = torch.get_device_module(device).synchronize
-    schedule = dict(wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first)
-    cuda_profiler = None
-    if device.type == "cuda":
-        scripts_root = str(Path(__file__).resolve().parents[2])
-        if scripts_root not in sys.path:
-            sys.path.insert(0, scripts_root)
-        from tools.cuda_profiler import CudaProfileParser, TorchCudaProfiler
+    experimental_config = profiler._ExperimentalConfig(
+        aic_metrics=profiler.AiCMetrics.PipeUtilization,
+        profiler_level=profiler.ProfilerLevel.Level1,
+        l2_cache=False,
+        data_simplification=False,
+    )
 
-        cuda_profiler = TorchCudaProfiler(prof_dir, activities=("CUDA",), **schedule)
-        profile = cuda_profiler.profile()
-    else:
-        profile = _npu_profiler(prof_dir, schedule)
-
-    with profile as prof:
+    with profiler.profile(
+        activities=[profiler.ProfilerActivity.NPU],
+        on_trace_ready=profiler.tensorboard_trace_handler(prof_dir),
+        record_shapes=False,
+        profile_memory=False,
+        with_stack=False,
+        schedule=profiler.schedule(
+            wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
+        ),
+        with_flops=False,
+        with_modules=False,
+        experimental_config=experimental_config,
+    ) as prof:
         for step in range(num_iters):
             _ = fn(*args)
             if step + 1 in (first_active_step, last_active_step):
                 # 采集开始前排空预热任务，停止采集前等最后一次 forward 完成。
-                synchronize()
+                torch.npu.synchronize()
             prof.step()
-
-    if cuda_profiler is not None:
-        if len(cuda_profiler.trace_paths) != 1:
-            raise ValueError(f"Expected one CUDA profiler trace in {prof_dir}, found {len(cuda_profiler.trace_paths)}")
-        parser = CudaProfileParser(cuda_profiler.trace_paths[0])
-        _write_cuda_statistics(prof_dir, parser.kernel_records())
 
     return prof_dir
 
@@ -261,7 +205,7 @@ def parse_op_statistic(prof_dir):
 
 def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     """
-    公共性能对比流程: eager vs inductor (welford 开关由环境变量 TORCHINDUCTOR_ENABLE_WELFORD
+    公共性能对比流程: eager vs inductor (welford 开关由环境变量 WELFORD_PERF_ENABLE
     控制, 1=开启 / 0=关闭, 每次运行只跑一个配置).
 
     1. eager 只测一次 (与 welford 开关无关); inductor 按当前开关编译/采集一次,
@@ -269,8 +213,9 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     2. CSV 每行标注 welford开关 (开启/关闭), 对应本次运行的实际配置.
     3. 验收: 仅开启组断言 — 耗时 <= eager × (1 + 5%).
     """
-    synchronize = torch.get_device_module(args[0].device).synchronize
-    synchronize()
+    skip_if_no_npu()
+    torch.npu.set_device(0)
+    torch.npu.synchronize()
 
     if rnumel is None:
         rnumel = _extract_rnumel(shape)
@@ -287,7 +232,7 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
         eager_fn = forward
         for _ in range(3):
             _ = eager_fn(*args)
-        synchronize()
+        torch.npu.synchronize()
 
         eager_prof_dir = os.path.join(_RESULT_DIR, f"prof_eager_{tag}")
         run_profiler(eager_fn, args, eager_prof_dir)
@@ -307,7 +252,7 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     # 预热 (确保编译完成)
     for _ in range(3):
         _ = compiled_fn(*args)
-    synchronize()
+    torch.npu.synchronize()
 
     state = "on" if enable else "off"
     label = "开启" if enable else "关闭"
@@ -379,32 +324,32 @@ def forward_layernorm(x, weight, bias):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_LN_PERF_001_layernorm_perf(norm_device):
+def test_TC_LN_PERF_001_layernorm_perf():
     """
     TC_LN_PERF_001: LayerNorm welford 开/关 性能对比 (大规约).
     shape: (4, 2048, 8192), 规约维 8192 (> 4096, 非persistent), dtype=float32.
     """
     dtype = torch.float32
     shape = (4, 2048, 8192)
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("layernorm", forward_layernorm, (x, weight, bias), dtype, shape)
 
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_LN_PERF_002_layernorm_large_reduction_perf(norm_device):
+def test_TC_LN_PERF_002_layernorm_large_reduction_perf():
     """
     TC_LN_PERF_002: LayerNorm 大规约性能 (rnumel=8192 > 4096, 非persistent).
     shape: (2, 4096, 8192), dtype=float32.
     """
     dtype = torch.float32
     shape = (2, 4096, 8192)
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare(
         "layernorm_large", forward_layernorm, (x, weight, bias), dtype, shape)
@@ -414,7 +359,7 @@ def test_TC_LN_PERF_002_layernorm_large_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_RMS_PERF_001_rmsnorm_perf(norm_device):
+def test_TC_RMS_PERF_001_rmsnorm_perf():
     """
     TC_RMS_PERF_001: RMSNorm welford 开/关 性能对比 (大规约).
     关闭 welford 走两步法规约, 开启 welford 走单遍 welford kernel (本文件统一开启).
@@ -422,23 +367,23 @@ def test_TC_RMS_PERF_001_rmsnorm_perf(norm_device):
     """
     dtype = torch.float32
     shape = (4, 512, 8192)
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("rmsnorm", forward_rmsnorm, (x, weight), dtype, shape)
 
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_RMS_PERF_002_rmsnorm_large_reduction_perf(norm_device):
+def test_TC_RMS_PERF_002_rmsnorm_large_reduction_perf():
     """
     TC_RMS_PERF_002: RMSNorm 大规约性能 (rnumel=8192 > 4096, 非persistent).
     shape: (2, 512, 8192), dtype=float32.
     """
     dtype = torch.float32
     shape = (2, 512, 8192)
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("rmsnorm_large", forward_rmsnorm, (x, weight), dtype, shape)
 
@@ -447,7 +392,7 @@ def test_TC_RMS_PERF_002_rmsnorm_large_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_BN_PERF_001_batchnorm_perf(norm_device):
+def test_TC_BN_PERF_001_batchnorm_perf():
     """
     TC_BN_PERF_001: BatchNorm welford 开/关 性能对比.
     training 模式按通道规约, 对比 welford 开/关两种规约实现.
@@ -455,9 +400,9 @@ def test_TC_BN_PERF_001_batchnorm_perf(norm_device):
     """
     dtype = torch.float32
     shape = (32, 64, 56, 56)  # NCHW
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("batchnorm", forward_batchnorm, (x, weight, bias), dtype, shape,
                      rnumel=shape[0] * shape[2] * shape[3])
@@ -465,16 +410,16 @@ def test_TC_BN_PERF_001_batchnorm_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_BN_PERF_002_batchnorm_large_reduction_perf(norm_device):
+def test_TC_BN_PERF_002_batchnorm_large_reduction_perf():
     """
     TC_BN_PERF_002: BatchNorm 大规约性能 (每通道规约维 = N*H*W = 16*56*56 = 50176).
     shape: (16, 256, 56, 56), dtype=float32.
     """
     dtype = torch.float32
     shape = (16, 256, 56, 56)  # NCHW
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("batchnorm_large", forward_batchnorm, (x, weight, bias), dtype, shape,
                      rnumel=shape[0] * shape[2] * shape[3])
@@ -484,16 +429,16 @@ def test_TC_BN_PERF_002_batchnorm_large_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_GN_PERF_001_groupnorm_perf(norm_device):
+def test_TC_GN_PERF_001_groupnorm_perf():
     """
     TC_GN_PERF_001: GroupNorm welford 开/关 性能对比.
     num_groups=8, 每组规约维 = C/G*H*W = 16*28*28 = 12544 (> 4096, 非persistent), dtype=float32.
     """
     dtype = torch.float32
     shape = (16, 128, 28, 28)  # NCHW, num_groups=8
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("groupnorm", forward_groupnorm, (x, weight, bias), dtype, shape,
                      rnumel=shape[1] // 8 * shape[2] * shape[3])
@@ -501,16 +446,16 @@ def test_TC_GN_PERF_001_groupnorm_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_GN_PERF_002_groupnorm_large_reduction_perf(norm_device):
+def test_TC_GN_PERF_002_groupnorm_large_reduction_perf():
     """
     TC_GN_PERF_002: GroupNorm 大规约性能 (每组规约维 = 32*32*32 = 32768 > 4096).
     shape: (8, 256, 32, 32), num_groups=8, dtype=float32.
     """
     dtype = torch.float32
     shape = (8, 256, 32, 32)  # NCHW, num_groups=8
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
-    weight = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[1], device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
+    weight = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("groupnorm_large", forward_groupnorm, (x, weight, bias), dtype, shape,
                      rnumel=shape[1] // 8 * shape[2] * shape[3])
@@ -520,7 +465,7 @@ def test_TC_GN_PERF_002_groupnorm_large_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_IN_PERF_001_instancenorm_perf(norm_device):
+def test_TC_IN_PERF_001_instancenorm_perf():
     """
     TC_IN_PERF_001: InstanceNorm welford 开/关 性能对比 (大规约).
     每样本每通道独立规约 (H*W), dtype=float32.
@@ -528,7 +473,7 @@ def test_TC_IN_PERF_001_instancenorm_perf(norm_device):
     """
     dtype = torch.float32
     shape = (8, 64, 80, 80)  # NCHW
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("instancenorm", forward_instancenorm, (x,), dtype, shape,
                      rnumel=shape[-2] * shape[-1])
@@ -536,14 +481,14 @@ def test_TC_IN_PERF_001_instancenorm_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_IN_PERF_002_instancenorm_large_reduction_perf(norm_device):
+def test_TC_IN_PERF_002_instancenorm_large_reduction_perf():
     """
     TC_IN_PERF_002: InstanceNorm 大规约性能 (规约维 = H*W = 128*128 = 16384 > 4096).
     shape: (4, 32, 128, 128), dtype=float32.
     """
     dtype = torch.float32
     shape = (4, 32, 128, 128)  # NCHW
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("instancenorm_large", forward_instancenorm, (x,), dtype, shape,
                      rnumel=shape[-2] * shape[-1])
@@ -553,7 +498,7 @@ def test_TC_IN_PERF_002_instancenorm_large_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_FULL_PERF_001_full_reduction_perf(norm_device):
+def test_TC_FULL_PERF_001_full_reduction_perf():
     """
     TC_FULL_PERF_001: 全归约性能 — r轴为全量规约轴, x轴等于1.
     torch.var_mean(x, dim=None) 整张量规约出标量, 对比 welford 开/关两种
@@ -561,7 +506,7 @@ def test_TC_FULL_PERF_001_full_reduction_perf(norm_device):
     """
     dtype = torch.float32
     shape = (1024, 8192)
-    x = torch.randn(shape, device=norm_device, dtype=dtype) * 0.1
+    x = torch.randn(shape, device='npu', dtype=dtype) * 0.1
 
     run_perf_compare("full_reduction", forward_full_var_mean, (x,), dtype, shape,
                      rnumel=shape[0] * shape[1])
@@ -571,7 +516,7 @@ def test_TC_FULL_PERF_001_full_reduction_perf(norm_device):
 
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
-def test_TC_TAIL_PERF_001_tail_block_perf(norm_device):
+def test_TC_TAIL_PERF_001_tail_block_perf():
     """
     TC_TAIL_PERF_001: 尾块非整除规约性能 — rnumel=8191 触发尾块 mask.
     载体 layernorm, 大均值输入 (10000+randn, 大数吃小数场景), 对比 welford
@@ -579,9 +524,9 @@ def test_TC_TAIL_PERF_001_tail_block_perf(norm_device):
     """
     dtype = torch.float32
     shape = (2, 4096, 8191)
-    x = (10000.0 + torch.randn(shape, device=norm_device, dtype=torch.float32)).to(dtype)
-    weight = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
-    bias = torch.randn(shape[-1], device=norm_device, dtype=dtype) * 0.1
+    x = (10000.0 + torch.randn(shape, device='npu', dtype=torch.float32)).to(dtype)
+    weight = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
+    bias = torch.randn(shape[-1], device='npu', dtype=dtype) * 0.1
 
     run_perf_compare(
         "tail_block", forward_layernorm, (x, weight, bias), dtype, shape)
@@ -3002,13 +2947,15 @@ _LN_CASES = TEST_CASES
 @pytest.mark.norm_welford_perf
 @pytest.mark.ai_generated
 @pytest.mark.parametrize("case", _LN_CASES, ids=lambda c: c["name"])
-def test_TC_LNINT_PERF_001_integrated_layernorm_welford_perf(norm_device, case):
+def test_TC_LNINT_PERF_001_integrated_layernorm_welford_perf(case):
     """
     TC_LNINT_PERF: LayerNorm-family 集成 case 性能补充 (用例定义已内置,
     覆盖 modelA/modelE1/qcv3/welford/cvr/union/zj_inlined 共 65 个).
     开启 welford 的 inductor vs eager 性能对比, 劣化 <= 5% 断言, 结果记录到 CSV.
     """
-    fwd, args = build_forward_and_inputs(case, norm_device)
+    skip_if_no_npu()
+    torch.npu.set_device(0)
+    fwd, args = build_forward_and_inputs(case, "npu:0")
     run_perf_compare(case["name"], fwd, args, case["dtype"], case["shape_str"],
                      rnumel=RNUMEL_MAP.get(case["name"]))
 

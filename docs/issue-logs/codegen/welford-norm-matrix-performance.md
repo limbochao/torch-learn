@@ -282,6 +282,6 @@ export TORCH_COMPILE_DEBUG=1 TRITON_STORE_BINARY_ONLY=0
 python -m pytest -q -s <repo>/scripts/tests/welford/test_welford_norm_ori.py -k 'not rmsnorm'
 ```
 
-本文的 RTX 4090 数据使用当时 CUDA 入口的 `fullgraph=True, dynamic=False`。当前 CUDA 入口沿用上述参数，
-将 `test_welford_norm_ori.py` 换为 `test_welford_norm_perf_cuda.py`。选择单项时替换 `-k` 表达式。
-[CUDA 与 NPU 对照命令](../../../scripts/tests/welford/README.md#cuda-与-npu-对照)
+本文的 RTX 4090 数据使用当时 CUDA 入口的 `fullgraph=True, dynamic=False`。当前 CUDA 入口独立运行，
+采集同一组用例的 eager 和 CUDA Inductor 默认策略。选择单项时替换 `-k` 表达式。
+[CUDA 命令](../../../scripts/tests/welford/README.md#cuda)

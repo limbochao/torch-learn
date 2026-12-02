@@ -13,37 +13,32 @@
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
-| `test_welford_norm_ori.py` | NPU 入口，定义两端共用的用例、编译参数和性能日志 |
-| `test_welford_norm_perf_cuda.py` | CUDA 入口，直接收集 `test_welford_norm_ori.py` 中的用例 |
+| `test_welford_norm_ori.py` | NPU 测试，支持 Welford 开关对照 |
+| `test_welford_norm_perf_cuda.py` | CUDA 测试，独立运行相同的 77 项用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
 两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
 仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
 
-## CUDA 与 NPU 对照
+## CUDA
 
 需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。选择空闲 GPU 后，在仓库根目录执行以下命令。
-测试在仓库旁的临时目录运行 75 项，覆盖 10 个固定场景和 65 个集成用例。NPU 使用相同的参数，将入口换成
-`test_welford_norm_ori.py`。
+测试在仓库旁的临时目录运行 75 项，覆盖 10 个固定场景和 65 个集成用例。
 
 ```bash
 (
     test_file="$PWD/scripts/tests/welford/test_welford_norm_perf_cuda.py"
     run_dir=$(mktemp -d "$PWD/../welford-norm.XXXXXX") || exit
     cd "$run_dir" || exit
-    export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
-    export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
-    export TORCH_COMPILE_DEBUG=1 TRITON_STORE_BINARY_ONLY=0
     python -m pytest -q -s "$test_file" -k 'not rmsnorm'
 )
 ```
 
-两端共用输入构造、`torch.compile(forward, backend="inductor")`、预热次数、采集窗口和 5% 性能断言。
-`TORCHINDUCTOR_ENABLE_WELFORD=1` 选择脚本的 eager 对照组，CUDA 使用上游 Inductor 的默认策略。
+CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志和汇总列记录为 `默认`。
 仅执行全规约时改用 `-k full_reduction`。只运行 12 个固定场景时改用 `-k 'not TC_LNINT_PERF_'`，其中包含两个 RMSNorm。
 
-两端都在当前目录的 `result_*/` 下写 `perf_summary.csv`。CUDA 将 Chrome trace 中的 kernel 时间汇总为
-`op_statistic.csv` 和 `kernel_details.csv`，共用 NPU 的读表和打印逻辑。计时为 10 次有效 forward 的平均设备耗时。
+两端都在当前目录的 `result_*/` 下按相同的列写 `perf_summary.csv`，逐算子日志使用相同的字段。
+CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，计时为 10 次有效 forward 的平均设备耗时。
 
 ## NPU 单项核验
 
@@ -72,6 +67,7 @@ instancenorm instancenorm_large full_reduction tail_block
 
 ```bash
 test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
+export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
 export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
 python -m pytest -q -s "$test_file" \
     -k 'TC_LN_PERF_ or TC_BN_PERF_ or TC_GN_PERF_ or TC_IN_PERF_ or TC_FULL_PERF_ or TC_TAIL_PERF_'
