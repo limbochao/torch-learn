@@ -29,6 +29,15 @@ title: 问题定位日志
 </article>
 
 <article class="tl-feature tl-card-accent-blue" markdown="1">
+
+### NPU 归约的 mask 优化与 codegen 回退修复
+
+- [PR #50781：整除 tile 的 mask 与共享 tl.where 条件](codegen/welford-divisible-mask-and-shared-where.html) 对照同一 `var_mean` 的原始和优化后 Triton DSL。
+- [PR #50782：NPU 归约 codegen 回退](codegen/npu-reduction-codegen-fallback-fixes.html) 复现 LayerNorm 的两层编译故障，并展示索引、布局、写回及 combine 的修复。
+
+</article>
+
+<article class="tl-feature tl-card-accent-blue" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>
   <span class="tl-badge">Welford</span>
