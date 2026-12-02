@@ -12,6 +12,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
+| `test_welford_norm_matrix.py` | CUDA 和 NPU 共用的 Norm 精度矩阵，对比 Inductor 与 eager |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
 | `test_welford_norm_ori.py` | NPU 测试，支持 Welford 开关对照 |
 | `test_welford_norm_perf_cuda.py` | CUDA 测试，独立运行相同的 77 项用例 |
@@ -19,6 +20,17 @@
 
 两个 RMSNorm 测试计算平方和，不使用 Welford。两个 LayerNorm 的 `M=8192,R=8192` 相同，
 仅前导维度的分组方式不同。具体覆盖范围以输入 shape 和规约轴为准。
+
+## 精度矩阵
+
+在安装了 CUDA 版 PyTorch、Triton 和 pytest 的 GPU 环境中，从仓库根目录运行。
+
+```bash
+WELFORD_TEST_DEVICE=cuda python -m pytest -q scripts/tests/welford/test_welford_norm_matrix.py
+```
+
+默认按 CUDA、NPU 的顺序选择可用设备。使用 `WELFORD_TEST_DEVICE=npu` 可指定 NPU，脚本会开启 NPU 的 Welford 配置。
+CUDA 使用上游 Inductor 的归约策略。配置检查 `TC_ENV_001` 仅在 NPU 执行，CUDA BF16 用例需要设备原生支持 BF16。
 
 ## CUDA
 
