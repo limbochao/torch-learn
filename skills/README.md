@@ -25,6 +25,8 @@ skills/<skill-name>/
 - `inductor-kernel-compile-debug/`: 单候选编译或 prerun 捕获、直接重放及独立 Triton 复现导出。
 - `debug-issue-archive/`: debug 类问题归档和去敏写作流程。
 - `torch-learn-skill-sync/`: source skill 与本地 installed skill 的同步流程。
+- [vscode-codex-model-picker-repair](vscode-codex-model-picker-repair/SKILL.md)：
+  VS Code Codex 插件的 Fast／Ultrafast、思考等级和模型目录配置修复，附元数据诊断脚本。
 - `openai-image-generation/`: 使用 Codex 凭证或自定义 OpenAI-compatible 凭证调用 Responses API 生图、修图和局部重绘。
 - `gitcode-create-issue/`: 整理问题材料并通过 GitCode API 创建 Issue，默认目标为 `Ascend/pytorch`。
 - `gitcode-create-pr/`: 检查 branch/diff、生成仓库模板正文并通过 GitCode API 创建 PR，默认 target 为
