@@ -9,6 +9,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -135,9 +136,20 @@ def main():
             rows = list(csv.DictReader(stream))
         if not rows or any(int(row["Count"]) <= 0 or int(row["Count"]) % 10 for row in rows):
             raise RuntimeError(f"Incomplete sampling: {rows}")
+        totals = [float(row["Total Time(us)"]) for row in rows]
+        if any(not math.isfinite(value) or value <= 0 for value in totals):
+            raise RuntimeError(f"Invalid device duration: {rows}")
         if any(int(row["Device_id"]) != args.device for row in rows):
             raise RuntimeError("Profiler physical device does not match selected device")
-        return {"us": sum(float(row["Total Time(us)"]) for row in rows) / 10, "ops": rows}
+        details = list(directory.rglob("kernel_details.csv"))
+        if len(details) != 1:
+            raise RuntimeError("Expected one kernel details file")
+        with details[0].open(encoding="utf-8-sig") as stream:
+            kernels = list(csv.DictReader(stream))
+        if (len(kernels) != sum(int(row["Count"]) for row in rows)
+                or abs(sum(float(row["Duration(us)"]) for row in kernels) - sum(totals)) > 0.05):
+            raise RuntimeError("Kernel details and operator statistics disagree")
+        return {"us": sum(totals) / 10, "ops": rows}
 
     def compare_values(actual, expected, atol=1e-5, rtol=1e-4):
         pairs = zip(actual, expected, strict=True) if isinstance(actual, (tuple, list)) else [(actual, expected)]
@@ -198,6 +210,11 @@ def main():
             save(output / "report.json", report)
     report["completed"] = True
     save(output / "report.json", report)
+    if report.get("errors"):
+        raise SystemExit(2)
+    if any(not row["accuracy"]["passed"] or any(not x["passed"] for x in row.get("fp64", {}).values())
+           for row in report["results"]):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
