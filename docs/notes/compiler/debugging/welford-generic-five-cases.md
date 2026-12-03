@@ -9,19 +9,68 @@ published: false
 原性能脚本的 `inductor <= eager * 1.05` 略严格，对应 95.238%。本文保留原始时间，另算 95% 目标。
 仅考虑通用 Inductor/codegen、Triton-Ascend、NPUIR 优化；不新增手写算子或 template。
 
+本次落地的通用改动使前四项连续三轮达到目标。tail 从当前 PR 基线的 500.310 µs 降到
+473.876 µs，但相对 eager 仍只有 79.23%，尚未完成五项全部达到 95% 的目标。
+五项精度均通过；tail 另通过全量 CPU FP64 参考。剩余工作主要围绕 tail 的分块归约、非对齐搬运和管线重叠。
+
 ## 数据与源码
 
 - 用户提供的 `Final/A5` 与 `Final/L20` 是离线基线；A5 使用 PR50830 分支，但数据未附精确提交号。
   不把离线生成物自动归属到当前 PR head。
 - 本次从 [PR50830](https://gitcode.com/Ascend/pytorch/pull/50830) 的
   `48d81c5666cf2da2c4c9af5dd0bb129f42e4e0b6` 创建 `perf/welford-pr50830-generic`，已推送 origin。
+- 最终分支提交为 [`384733b6be`](https://gitcode.com/luqichao/pytorch_new/commit/384733b6bedf8fd99ea92951b597f4b4565f362c)。
+  实测提交 `f806b5c9dc` 与最终提交的完整 Git tree 相同：
+  `3d21fbabaa5228bf08c31d1a581a2b4385cc573f`。最后一项未通过回归的展开实验已撤回。
 - 原用例为 [test_welford_norm_ori.py](../../../../scripts/tests/welford/test_welford_norm_ori.py)，
   确切输入与 forward 直接复用；新实验入口为
   [run_welford_generic_study.py](../../../../scripts/tests/welford/run_welford_generic_study.py)。
 - 新实验使用 NPU_A5 容器、`pta_213_case`，对当前提交的 compiler Python 文件建立进程专用 overlay。
   底层 native wheel 共用，未重编译。Python 3.11.15、torch 2.13.0+cpu、
   torch_npu 2.13.0.dev20261129、Triton 3.6.0。
+- 性能对照固定物理卡 6、映射后逻辑卡 0。启动前检查负载，卡上存在其他常驻进程；
+  并非独占环境，因此报告同轮 eager、重复范围和编译候选，不能将微秒级波动归为源码收益。
 - 归档只收最终结果与分析；原始 profiler、DSL/IR、缓存留在 `<workspace>/tmp/welford/`。
+
+## 同卡复测结果
+
+使用原用例输入、FP32、同轮 eager 对照；每项 3 轮，每轮每条路径 10 次 forward，交替测量顺序。
+下表时间取三轮中位数；性能比为两列中位数相除。最后一列保留逐轮配对比值范围。
+
+| 用例 | eager µs | Inductor µs | 性能比 | 三轮配对性能比 |
+| --- | ---: | ---: | ---: | ---: |
+| groupnorm | 7.090 | 6.809 | 104.13% | 102.87%–104.76% |
+| groupnorm_large | 6.210 | 4.666 | 133.09% | 125.11%–134.92% |
+| instancenorm | 16.947 | 8.087 | 209.57% | 194.00%–210.60% |
+| full_reduction | 2.814 | 2.208 | 127.41% | 127.26%–128.20% |
+| tail_block | 375.452 | 473.876 | 79.23% | 79.09%–79.41% |
+
+[汇总 CSV](../../../../artifacts/welford-generic-five-cases/results.csv) ·
+[15 组配对测量](../../../../artifacts/welford-generic-five-cases/rounds.csv) ·
+[精度结果](../../../../artifacts/welford-generic-five-cases/accuracy.json) ·
+[源码与证据哈希](../../../../artifacts/welford-generic-five-cases/evidence-manifest.json)。
+
+tail 的同轮目标上限是 395.212 µs，还需降低 16.60% 的耗时。
+前四项的每一轮都超过 95%；本次没有使用平均值掩盖未达标轮次。
+
+## 已落地改动与收益归因
+
+| 通用改动 | 适用条件与实际证据 |
+| --- | --- |
+| 对齐 view 前后的迭代域后融合归约输出 | 静态 Welford producer + pointwise consumer；重新检查原有内存依赖。两个 GroupNorm 从 2 个 kernel 变为 1 个 |
+| 修正 tuple/list 范围的乘积比较 | `LoopBody` 重索引返回 tuple；统一为 `NumelList` 后，后端正确识别相等的元素总数 |
+| 补充完整 R 候选，包括对齐的非二次幂块 | 行块 × 归约块仍限制在 16384 个元素内，保留原候选；GN 获胜 `1×16×576`，GN_large `1×32×256`，IN `2×6400` |
+| 暴露静态 R 和单 program 的确定边界 | full reduction 获胜 R=8192，TTIR 无 R 循环、无 program-id，输入 load 为 1 处 |
+| 使用有效计数合并尾块中心矩 | 静态单 R 轴，保留语义 mask；每块先求 mean 与中心平方和，再按有效元素数合并，避免 `E[x²]-E[x]²` 的抵消误差 |
+| 有界展开短 R 循环 | 最多展开 4 次，给编译器消除重复读取的机会；最终 tail 为 `7×2048`，每 program 处理 14 行 |
+
+GroupNorm 仅融合时仍为 10.350 µs，补充完整且无需 padding 的块后才降到 6.809 µs。
+InstanceNorm 的当前 PR 基线获胜 `16×256`，统计与输出各 25 轮；完整 8192 块实验为约 14.326 µs，
+最终对齐的 6400 块降到 8.087 µs。最终 TTIR 有 1 处输入 load、2 次 reduce，R 循环已消失。
+这些变化同时涉及 tile、mask、循环与输入复用，不能将全部收益归于某一条算术指令。
+
+全归约最终 TTIR 仍有 3 个 reduce，其中 count 为全 1 向量的归约；静态 count 的进一步折叠
+仍可由 Triton 完成。本次并未将它误记为已经消除。
 
 ## Final 基线
 
@@ -44,6 +93,9 @@ L20 五项分别达到 eager 的 148.61%、268.14%、181.06%、226.18%、158.91%
 
 M 表示独立统计组数，R 表示每组归约长度。tile 表示一次处理的数据块，mask 表示屏蔽无效元素。
 例如 R=6400、R tile=256 需要 25 轮；tile=8192 可一轮完成，但必须屏蔽 1792 个无效元素。
+TTIR 是 Triton 优化后的中间表示，`ttadapter` 是转换到 NPU 编译器接口的中间表示；
+UB 是片内临时存储。CSE 指消除相同表达式，例如地址、mask 和值都相同时复用一次读取。
+PMU 的 MTE2/MTE3 反映搬入/搬出管线活动，向量时间反映向量计算管线活动。
 
 ### GroupNorm 两项：统计与输出之间存在 kernel 边界
 
@@ -88,7 +140,126 @@ DSL 的统计循环维护逐 lane mean/M2/count，随后读取输入做 affine�
 候选包括静态有效计数、减少循环状态、满 R tile 与行 tile 联合搜索，以及低层非对齐访存。
 任何候选必须保留大均值、小方差的稳定性。全量输出需与同输入 eager 和分块 CPU FP64 参考比较。
 
-## 验证进度
+## 各编译层的优化责任
 
-已完成离线数据与 DSL 核对；当前提交的同卡基线、候选实验和准确性验证进行中。
-尚未声明任何新增优化达到 95%。最终记录应区分源码修改、实验策略与未验证的底层候选。
+下面区分已落地的上层规则和待独立验证的底层候选。相关代码入口：
+
+| 入口 | 本次关注点 |
+| --- | --- |
+| [choices.py::_reindex_welford_epilogue](https://gitcode.com/luqichao/pytorch_new/blob/384733b6bedf8fd99ea92951b597f4b4565f362c/torch_npu/_inductor/choices.py#L67) | 对齐静态 view 后重新检查依赖 |
+| [scheduling.py::group_fn/can_fuse](https://gitcode.com/luqichao/pytorch_new/blob/384733b6bedf8fd99ea92951b597f4b4565f362c/torch_npu/_inductor/codegen/scheduling.py#L223) | 范围类型一致性、归约与输出融合许可 |
+| [triton_heuristics.py::_triton_config_npu_index_legacy](https://gitcode.com/luqichao/pytorch_new/blob/384733b6bedf8fd99ea92951b597f4b4565f362c/torch_npu/_inductor/runtime/triton_heuristics.py#L4039) | 完整 R、行 tile、每 program 行块候选 |
+| [triton.py::codegen_static_numels/welford_reduce/codegen_body](https://gitcode.com/luqichao/pytorch_new/blob/384733b6bedf8fd99ea92951b597f4b4565f362c/torch_npu/_inductor/codegen/triton.py#L2708) | 静态边界、有效 count、中心矩与短循环 |
+| [triton_helpers.py::welford](https://gitcode.com/luqichao/pytorch_new/blob/384733b6bedf8fd99ea92951b597f4b4565f362c/torch_npu/_inductor/runtime/triton_helpers.py#L131) | 当前三次单输入 reduce 的 fallback |
+| `triton-ascend/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp` | 多状态 reduce 的低层表达能力 |
+
+### Inductor：迭代域、tile 搜索与可证明的静态信息
+
+GroupNorm 的 fusion 日志已确认 `memory deps did not match`，仅调整后端 tiling 许可不能修复。
+统计量写 `8*d0+d1`，消费端读 `8*d0+(d1//16)`，需要先重建共同迭代域再执行依赖合法性检查。
+该规则可以覆盖“归约 + view + 广播输出”的静态图，不需要专用算子分解或 template。
+实验中还确认 `LoopBody.reindex_iter_loops` 返回 tuple 范围，而 NPU `group_fn` 仅对 list 包装
+`NumelList`。前者按 tuple 比较，后者按元素乘积比较，导致对齐后仍报 `nodes numel incompatibility`。
+已统一这两种范围的乘积语义，并保留普通依赖合法性检查；不同统计组之间的读不能因此变成本地读。
+
+新 PR 同卡基线的 InstanceNorm 获胜配置为 `X0BLOCK_SUB=16,R1BLOCK_SUB=256`，
+TTIR 明确执行 25 个统计 tile，随后再执行 25 个输出 tile。
+tail 的配置为 `X1BLOCK_SUB=5,R2BLOCK_SUB=1024`，统计与输出各 8 轮。
+full reduction 的 `R0BLOCK_SUB=1024`，单 program 8 轮。
+因此完整 R 块、行块大小与每个 program 的行数应共同进入搜索，而非只偏好整除候选。
+
+### Triton-Ascend：循环简化与 Welford 归约表达
+
+tail 的获胜 TTIR 在 R 循环中携带三个 `tensor<5x1024xf32>` 状态，
+保留 `arith.divf`、逐 lane 首样本选择及最终 count 归约。
+对于静态 R，可以分析每条 lane 的有效次数，并使 reciprocal 先以标量计算再广播。
+这需要区分尾部 lane 和整块 lane，且不能删除语义 mask；未知数据相关 mask 不适用。
+Inductor 可提供证明信息，Triton 可在循环与常量分析中消除此类冗余。
+
+`torch_npu/_inductor/runtime/triton_helpers.py::welford` 将状态合并拆为三个单输入规约。
+本地 Triton-Ascend `872fa1ed68` 的 `TritonOpConverter.cpp::convertToTargetOpExtended`
+对多于两个操作数的 reduce 只有静态 rank-1 标量循环退路，不能视为高效多状态向量归约。
+通用的多状态树形归约支持值得由 Triton-Ascend 与 NPUIR 联合处理；
+本地源码版本未证明等同于远程 wheel，当前没有构建或测量其性能收益。
+这主要服务于仍需 Welford fallback 的场景；已经改成每块中心矩的路径，不应把剩余差距继续归为
+三个逐 lane Welford 状态。底层优化的优先级要以最终获胜 IR 为准。
+
+### NPUIR：向量归约、buffer 复用与传输重叠
+
+`Final` PMU 中 tail 的 eager/compiled 向量活动时间分别为 105.531/290.099 µs，
+MTE2 分别为 365.207/298.075 µs；compiled 总耗时仍更长。
+InstanceNorm compiled 向量时间 11.752 µs，MTE2 10.743 µs，eager 的 BatchNorm 主 kernel
+对应为 6.560/3.822 µs。它们支持继续检查小块归约和重复搬运，不能单凭该表认定 HBM 已满。
+PMU 管线可重叠，时间不能相加成总耗时。
+`ttadapter` 的 `memref.alloc` 也不等于最终 UB 物理分配，不能仅按这些张量大小相加推算 UB 峰值。
+
+NPUIR 候选包括中心矩计算与 reduce 的融合、静态完整 tile 下前后输入 buffer 的复用、
+mask/非对齐行传输降低，以及输出搬运与下一块读取的 multibuffer 调度。
+要用同一 DSL、相同 tile 和编译选项对照低层 IR 才能归因；目前这些是有上层 IR 依据的候选。
+已获得的完整 R InstanceNorm `ttadapter` 中，统计和输出共用一次输入 `memref.copy`，
+说明这种情况下现有后端已经完成输入复用，不能再把它作为尚未实现的收益。
+但同一 IR 仍构造 6400 个 1 加 padding 0 的 count 张量并 reduce；
+由静态有效长度直接得到 count，是更具体的常量折叠机会。
+
+tail 的中心矩候选获胜 tile 为 `2×4096` 时，`ttadapter` 已把统计阶段的两块展开，
+但输出阶段仍保留 2 次循环：统计输入搬运两次，随后输出阶段再次搬运两次。
+后一个循环还使用动态长度的 `subview` 来处理 4095 个有效元素。
+可先在 Inductor 暴露短静态循环，再观察 Triton 的 CSE 和 NPUIR 的 buffer 复用；
+如果保留两块输入导致 UB 压力上升，应在相同 tile 下比较 compiler 的内存分配与搬运调度。
+这是具体的上下层协作切入点，不能由“减少循环次数”直接推导出性能一定提升。
+
+## tail 的剩余差距与分层优先级
+
+最终 tail 的 TTIR 保留首块统计，以及 `1..4` 的剩余统计循环；输出阶段四块已经展开。
+第一块输入可复用，后续块仍有重新读取。行块为 7，8192 行不能整除，因此还有行尾 mask；
+每行 8191 个元素导致末块只有 2047 个有效元素。静态 shape 并不等于所有 tile 都可去除 mask。
+
+[同卡 tail PMU 汇总](../../../../artifacts/welford-generic-five-cases/tail-pmu.csv)如下，单位 µs。
+新结果是 30 次调用均值，PR 基线为 10 次；管线活动时间可重叠。
+
+| 路径 | 总时间 | 向量活动 | 标量活动 | MTE2 | MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 当前 PR 基线 compiled | 500.310 | 299.453 | 83.086 | 300.946 | 146.981 |
+| 保留改动 compiled | 473.666 | 259.738 | 31.821 | 235.858 | 75.387 |
+| 同轮 eager | 375.419 | 105.079 | 62.676 | 365.196 | 265.946 |
+
+新代码已减少标量和搬运活动，向量活动仍明显高于 eager，且各管线活动占总时间的比例不同。
+这支持检查归约实现和搬运调度；无法仅凭这些数字认定 HBM 已饱和，或计算精确的管线等待时间。
+
+| 优先级 | 负责层 | 下一项可验证工作 | 验证方式 |
+| --- | --- | --- | --- |
+| P0 | Triton-Ascend + NPUIR | 在固定 `7×2048` 等配置上检查中心矩、广播、平方与 reduce 的融合，以及输出阶段重复搬运 | 固定 DSL、tile、输入和编译选项，只改变编译器；比较最终 IR、PMU 与全量 FP64 误差 |
+| P0 | NPUIR | 非对齐 `stride=8191` 和末块 2047 的搬运；片内 buffer 生命周期、输入/输出传输重叠 | 对比完整块与尾块的 DMA lowering、实际 UB 分配和同步；保持统计数值算法一致 |
+| P1 | Inductor | 完整 R、分块 R、行块与 program 行数联合选型；把实测资源约束用于候选筛选 | 通过通用候选搜索验证，避免只为 8191 固定一个配置；保留其他形状回归 |
+| P1 | Triton-Ascend | 常量 count 归约折叠、已知 program 范围和短循环传播 | full reduction 已暴露 count 机会；mask、动态长度和未知间接索引需保留正确语义 |
+| P2 | Triton-Ascend + NPUIR | 高效多状态树形 reduce | 服务仍走三状态 fallback 的场景；不把它当作最终 tail 中心矩路径的直接收益 |
+
+更激进的剩余统计循环展开实验 `714d4bb3c8` 没有改善 tail，并使两个定向用例走到
+测试明确禁止的 no-linear fallback，已撤回。当前分支未保留这项实验。
+
+## 验证与复现
+
+当前 PR head 的独立同卡基线见
+[pr-head-baseline.csv](../../../../artifacts/welford-generic-five-cases/pr-head-baseline.csv)。
+五项均已与 eager 比较通过，tail 的 compiled/eager 也分别通过全量 CPU FP64 参考。
+它与 Final 使用不同批次，尤其 full reduction eager 从 2.368 变为 2.914 µs，不能混合作为配对结果。
+
+前四项与 eager 的比较全部通过，使用 `atol=1e-5, rtol=1e-4`。
+tail 为大偏移压力输入，使用 `atol=5e-3, rtol=1e-3`；compiled/eager 最大绝对差为 0.000817，
+compiled/CPU FP64 为 0.000602，eager/CPU FP64 为 0.000560，所有输出不匹配数和非有限数均为 0。
+CPU 参考对完整 8192×8191 输出按 128 行分块计算，未抽样；精度比较不计入性能时间。
+
+`test/_inductor/test_looped_welford_codegen.py` 的验证范围见
+[验证结果](../../../../artifacts/welford-generic-five-cases/validation.json)：
+
+- `f806b5c9dc`：`view_affine_epilogue`、`full_reduction_offset`、
+  `contiguous_reduction_and_row_tails`、`affine_epilogue_and_independent_norms`，4 passed。
+  包括两个非目标 view 因子分解、8192/8201/16384 等归约长度、奇数行和独立统计量。
+- view 融合规则在 `bab7a06220` 另跑 `view_epilogue_with_shifted_statistics` 反例，
+  连同上述四项共 5 passed，避免误将其他统计组的数据当作当前组。
+- 本地对所有修改的 Python 文件执行语法编译、`git diff --check`；远程最终 checkout 已回到保留提交。
+
+验证只覆盖本次五个性能用例和相关 codegen 回归，尚未做 TorchBench 或动态形状的全面验证。
+调用方式见 [脚本 README](../../../../scripts/tests/welford/README.md#pr-分支通用优化对照)。
+原始证据位于 `<workspace>/tmp/welford/generic-study-20261203/`，包括 `runs/baseline`、
+`runs/final-1`、`regression-final.log` 与 XML；正式结果和哈希留在本仓 artifacts。

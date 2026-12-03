@@ -16,6 +16,7 @@
 | `test_welford_norm_ori.py` | 当前 NPU 性能标准，75 项，支持 Welford 开关对照 |
 | `test_welford_norm_perf_cuda.py` | 对应的 CUDA 性能脚本，独立运行相同的 75 项用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
+| `run_welford_generic_study.py` | 使用独立 compiler overlay 对照五类原始用例，交替采集 eager/compiled |
 
 两个固定 LayerNorm 都有 8192 行，每行归约 8192 个元素。NPU 和 CUDA 使用相同的输入布局与算子链。
 modelA 由 `(y0, 512, 64, 16)` 视图转为 `(y0, 64, 8192)` 做 LayerNorm。
@@ -57,6 +58,29 @@ CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志
 CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，将 10 次有效 forward 的设备 kernel 耗时之和除以 10。
 
 ## NPU 单项核验
+
+### PR 分支通用优化对照
+
+在 NPU_A5 容器的 `pta_213_case` 中，从工作目录运行。`--source-tree` 指向已拉取明确提交的
+Ascend/pytorch checkout；脚本复用已安装的 native wheel，复制该 checkout 的 compiler Python 文件到独立 overlay。
+它直接调用 `test_welford_norm_ori.py` 的原始构造函数和 forward，并记录源提交和文件哈希。
+
+```bash
+python <repo>/scripts/tests/welford/run_welford_generic_study.py \
+    --source-tree <pytorch-checkout> --output-dir <outside-repo>/five-cases \
+    --device 6 --rounds 3
+```
+
+`--device` 是已检查占用情况的物理卡编号，脚本设置可见设备后使用逻辑卡 0。
+`--cases` 可选 `groupnorm groupnorm_large instancenorm full_reduction tail_block`。
+每轮各采集 10 次 forward 的设备 kernel 总时间，交替执行 eager/compiled，
+并核对 OP Count、物理卡及 kernel 明细总和。性能统计不包含编译、输入创建和精度比较。
+普通输入比较 eager；tail 另检查全量 CPU FP64 参考。异常或精度失败会非零退出。
+
+每次使用新输出目录。仓库只保留最终表格；完整 `report.json`、profiler、DSL/IR 和缓存保存在仓库外。
+[五类用例分析](../../../docs/notes/compiler/debugging/welford-generic-five-cases.md)记录基线、优化归因与验证范围。
+
+### 原始单项核验入口
 
 需要目标环境的 PyTorch、torch_npu、Triton 和 pytest。先在允许的空闲物理卡上设置
 `ASCEND_RT_VISIBLE_DEVICES`，映射后脚本使用逻辑卡 0。在仓库外工作目录执行：
