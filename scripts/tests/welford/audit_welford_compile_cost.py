@@ -54,7 +54,8 @@ def worker(args):
     from torch_npu._inductor import config as npu_config
     from torch_npu._inductor.runtime import triton_heuristics as heuristics
 
-    torch.npu.set_device(0)
+    if not args.count_only and not args.compile_only:
+        torch.npu.set_device(0)
     revision = subprocess.check_output(
         ["git", "rev-parse", args.policy_revision], cwd=args.source_tree, text=True,
     ).strip()
