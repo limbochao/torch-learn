@@ -80,6 +80,30 @@ python <repo>/scripts/tests/welford/run_welford_generic_study.py \
 每次使用新输出目录。仓库只保留最终表格；完整 `report.json`、profiler、DSL/IR 和缓存保存在仓库外。
 [五类用例分析](../../../docs/notes/compiler/debugging/welford-generic-five-cases.md)记录基线、优化归因与验证范围。
 
+### 候选扩展的冷编译成本
+
+`audit_welford_compile_cost.py` 对同一批 `output_code.py` 切换候选生成函数，
+逐项统计调优候选、去重后的编译变体、编译任务耗时和并行编译墙钟时间。
+生成 DSL 保持原样；各进程使用新的 Triton/Inductor 缓存，第二轮倒置策略顺序。
+
+```bash
+python <repo>/scripts/tests/welford/audit_welford_compile_cost.py \
+    --source-tree <pytorch-checkout> --overlay <study-run>/overlay \
+    --debug-root <study-run>/torch_compile_debug \
+    --output-dir <outside-repo>/compile-cost --device 0 --rounds 2 --compile-only
+```
+
+`--debug-root` 应是五项原始用例按默认顺序执行后生成的 debug 目录。
+`--baseline-revision` 与 `--candidate-revision` 指定候选函数所在提交；其余 compiler 代码使用 `--overlay`。
+`--count-only` 只枚举候选，不编译或执行 kernel。完整测量用 wrapper 的 `get_args()` 建立输入，
+启动器创建、调优和首次调用单独计时，不将 Python/NPU 初始化、图捕获、AOT 或 codegen 算入后端编译。
+`--count-only` 和 `--compile-only` 复用 DSL 中记录的 NPU 向量核数，避免候选枚举时查询设备属性。
+`--compile-only` 只编译，不创建输入或执行调优，适合只量化后端编译成本。
+编译后端自身仍可能查询硬件核数；可附加 `--device-info <profiler>/device_N/info.json.N`，
+将后端核数查询替换为该记录的 `ai_core_num`、`aiv_num`，并检查向量核数与 DSL 一致。
+该选项只用于编译对照；不会改写生成 DSL、tile 或编译选项。
+`compile_work_s` 是各并行任务耗时之和，不能当成用户实际等待时间；实际等待看 `compile_wall_s`。
+
 ### 原始单项核验入口
 
 需要目标环境的 PyTorch、torch_npu、Triton 和 pytest。先在允许的空闲物理卡上设置
