@@ -69,11 +69,26 @@ def worker(args):
 
     tuners = []
     dsl_hashes = []
+    recorded_vector_cores = []
 
     def capture_kernel(_compiler, kernel_name, kernel_source, **_kwargs):
         # Preserve the exact generated DSL, including constexpr declarations.
         path = output / f"kernel_{len(tuners)}.py"
         path.write_text(kernel_source)
+        if args.count_only or args.compile_only:
+            devices = [node for node in ast.walk(ast.parse(kernel_source))
+                       if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                       and node.func.id == "DeviceProperties"]
+            if len(devices) != 1:
+                raise RuntimeError("Expected one recorded DeviceProperties in kernel DSL")
+            properties = {kw.arg: ast.literal_eval(kw.value) for kw in devices[0].keywords}
+            if properties["type"] != "npu" or properties["multi_processor_count"] <= 0:
+                raise RuntimeError("Expected NPU vector-core count in recorded DeviceProperties")
+            # NPUDeviceProperties.create records props.vector_core_num in this
+            # field. Reuse it to avoid initializing a device just for tiling.
+            cores = properties["multi_processor_count"]
+            npu_config.__dict__["num_vector_core"] = cores
+            recorded_vector_cores.append(cores)
         module = load_module(path, f"audit_kernel_{len(tuners)}")
         tuner = getattr(module, kernel_name)
         tuners.append(tuner)
@@ -87,6 +102,7 @@ def worker(args):
         "device": args.device, "precompile_threads": npu_config.precompile_thread_num,
         "torch": torch.__version__, "torch_npu": torch_npu.__version__, "triton": triton.__version__,
         "torch_npu_path": torch_npu.__file__, "kernels": [],
+        "recorded_vector_cores": recorded_vector_cores,
     }
     for index, tuner in enumerate(tuners):
         plan = heuristics.build_candidate_plan(tuner.configs, tuner.runtime_block_arg_names)
