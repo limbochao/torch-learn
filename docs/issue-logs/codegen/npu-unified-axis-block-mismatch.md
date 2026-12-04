@@ -1,44 +1,132 @@
 ---
-title: PR !51001 修复 NPU 展平后的分块参数错配
+title: PR !51001 修复 NPU 分块缺参和最后一块的读写边界
 published: false
 ---
 
-# PR !51001 修复 NPU 展平后的分块参数错配
+# PR !51001 修复 NPU 分块缺参和最后一块的读写边界
 
-NPU Inductor 先选分块轴，再根据访存地址把多个坐标合成一根展平轴。!51001 在展平发生时同步更新
-已选的分块轴，并让派生坐标沿用展平轴的边界检查。这同时解决启动缺参和尾块读写的问题。
+编译器会把一张表里的计算分给多个 NPU 任务，这里称为分块。编译这个用例时，旧代码先决定每个任务算几行，
+生成读写代码时却改用整张表里的编号。
+!51001 在换编号时一起更新分工，并检查每个任务读写的编号是否有效。
 [Ascend/pytorch PR !51001](https://gitcode.com/Ascend/pytorch/merge_requests/51001)
 
-## 现象和历史
+## 用例
 
-两路 `mean` 的输出既单独返回，又参与一个五段 `cat`。在 Ascend 950 上，
-Ascend/pytorch `master` `4f57da690b` 生成的 ComboKernel 在 autotune 预跑时
-缺少 `X5BLOCK_1`。这个参数指定分块大小，一个设备 program 就是负责其中一块数据的并行实例。
-同一轮的 798 次预跑都报同一个缺参，最终没有可用的实测配置。
+在 CPU 上运行这段代码会打印两张平均值表 `a`、`b` 和拼接结果 `joined` 的大小，以及同一个平均值在两张表里的值。
+[PR !51001 的回归用例](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/test/_inductor/test_combo_kernel_codegen.py#L441-L476)
+
+```python
+import torch
+
+
+def fn(x, y, pad):
+    aten = torch.ops.aten
+    mean_x = aten.mean.dim(x, [2])  # [199, 10, 64]
+    a = aten.reshape.default(mean_x, [199, 640])  # [199, 640]
+    mean_y = aten.mean.dim(y, [2])  # [199, 10, 64]
+    b = aten.reshape.default(mean_y, [199, 640])  # [199, 640]
+    joined = aten.cat.default([pad, a, b, pad, pad], 1)  # [199, 3200]
+    return a, b, joined
+
+
+generator = torch.Generator().manual_seed(0)
+shapes = ((199, 10, 6, 64), (199, 10, 10, 64), (199, 640))
+x, y, pad = (torch.randn(shape, dtype=torch.float16, generator=generator) for shape in shapes)
+
+# 把 y 的第 2 批、第 2 张小表、第 3 列设成 1 到 10，方便观察这个平均值。
+y[1, 1, :, 2] = torch.arange(1, 11, dtype=y.dtype)
+
+a, b, joined = fn(x, y, pad)
+print(tuple(a.shape), tuple(b.shape), tuple(joined.shape))  # (199, 640) (199, 640) (199, 3200)
+print(b[1, 66].item(), joined[1, 1346].item())  # 5.5 5.5
+```
+
+### 从输入的一列跟到两张输出表
+
+`x`、`y` 都有 199 批数据，每批有 10 张小表。`x` 的小表有 6 行、64 列，`y` 的小表有 10 行、64 列。
+PyTorch 的下标从 0 开始。`y[1, 1, :, 2]` 取第 2 批、第 2 张小表、第 3 列的全部 10 个数。
+
+1. **`mean.dim(y, [2])` 对每列里的 10 个数求平均。** `2` 选中 `[199, 10, 10, 64]` 里的第三个数字，也就是小表行数。
+   用例设进去的 `1` 到 `10` 在 `mean_y[1, 1, 2]` 变成 `5.5`。`x` 的同一步每列用 6 个数。
+2. **`reshape.default(mean_y, [199, 640])` 把同一批接成一行。** 每批有 10 张小表，每张算出 64 个平均值，接起来就是 640 列。
+   第 2 张小表的第 3 个平均值放在第 `64 + 3 = 67` 列，写成代码就是 `b[1, 66]`。
+3. **`cat.default([pad, a, b, pad, pad], 1)` 把五段横着拼。** `1` 选中 `[199, 640]` 的第二个数字，也就是列数。
+   `b` 前面有 `pad` 和 `a` 两段，所以那一个 `5.5` 放在拼接结果第 2 行第 `640 + 640 + 67 = 1347` 列，
+   写成代码就是 `joined[1, 1346]`。
+
+求平均时用三个下标找这个数，拼接时用两个。编译器重新检查两种写法时，发现它们指向 `b` 里的同一个位置。
+这轮检查叫 `reorder`。通过后，编译器把求平均和「把 `b` 放进 `joined`」编到一起，算出 `5.5` 就能写到两个位置。
+[重新比较读写位置的代码](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L6895-L6975)
+
+## 为什么会缺少 `X5BLOCK_1`
+
+编译器原先按 `b` 的 199 行分工，用 `x5` 表示行号。后来它改用 `x3` 从表的开头给每个结果编号，一共有
+`199 × 640 = 127360` 个位置。比如 `b[1, 66]` 的编号是 `1 × 640 + 66 = 706`。这样只知道 `706`，也能算回
+原来的行和列，找到要读的 10 个输入数以及要写的两个位置。把多个下标合成一个编号叫**展平**。
+
+换成新编号后，启动代码还在等 `X5BLOCK_1`，也就是每个任务分到几行。试运行用于挑选合适的分块大小，
+它已经按新编号给出 `X3BLOCK_1`，也就是每个任务分到多少个平均值。旧参数没收到，平均值还没开始算，启动就报错了。
+在 Ascend 950 上，`master` `4f57da690b` 打开 ComboKernel 时复现了这个错误。ComboKernel 会把多个设备计算放到一次启动里。
+当时的 798 次试运行都因为同一个缺参失败。
 
 ```text
 launcher() missing 1 required positional argument: 'X5BLOCK_1'
 RuntimeError: No compatible measured subkernel configurations
 ```
 
+!51001 在展平时把原来分给 `x5` 的工作改按 `x3` 分配。启动和试运行都用 `X3BLOCK_1`，设备上的每个任务也用同一个参数
+算自己的起点。图左边是出错的过程，右边是修复后的过程。
+
+![PR !51001 的流程图。换成整体编号时同步修改分工，启动和试运行使用同一个参数，并检查块尾的读写。](assets/npu-unified-axis/pr-51001-block-mismatch.png)
+
+<details>
+<summary>Mermaid 源码</summary>
+
+```mermaid
+flowchart TD
+    A["先按 b 的 199 行分工<br/>x5 表示行号"] --> B["生成读写代码时改用 x3<br/>为 b 的 127360 个位置编号"]
+    B -->|修复前| C["已改用 x3 找位置<br/>分工仍按旧行号 x5"]
+    B -->|PR 51001| F["把分工从 x5 改到 x3<br/>清除按行分工的调优计划"]
+    C --> D["启动要每份任务的行数<br/>试运行给的是平均值个数"]
+    F --> G["启动和试运行都用<br/>X3BLOCK_1<br/>指定每份任务的平均值个数"]
+    D --> E["启动缺少 X5BLOCK_1<br/>读写代码也缺少边界检查"]
+    G --> H["每份任务从自己的编号开始<br/>x3_mask 检查块外的读写"]
+
+    classDef shared fill:#eff6ff,stroke:#4672a9,color:#183153
+    classDef old fill:#fff4eb,stroke:#a76639,color:#522812
+    classDef fixed fill:#eaf8f0,stroke:#398269,color:#194239
+    class A,B shared
+    class C,D,E old
+    class F,G,H fixed
+```
+
+</details>
+
+### 为什么最后一块还要检查边界
+
+假设每个任务分到 4096 个位置，前 31 个任务一共覆盖 `31 × 4096 = 126976` 个位置。第 32 个任务只剩
+`127360 − 126976 = 384` 个结果要算。编号 `127360` 已经是第 200 行的开头，可 `b` 和 `joined` 都只有 199 行。
+修复后的 `x3_mask` 会检查编号是否到了当前任务或整张表的末尾。这个例子里，它会挡住从 `127360` 起的读写。
+
+<details>
+<summary>2.10 的处理方式以及编译器怎么比较位置</summary>
+
 2.10 上，PR !50311 的 `e25b5880fe` 让 `fuse_nodes_once()` 的最后一次 `can_fuse()`
 复查也带上了 `is_reorder_round`。PR !50500 的 `026bb30dd1` 撤回这处传参，
 该次复查恢复使用默认的 `False`，因此可以避开这次融合。2.13 的
 `torch_npu/_inductor/scheduler.py::fuse_nodes_once()` 在复查时传入了这个标志，
-修复落在后续的设备代码生成。 [2.10 PR !50311](https://gitcode.com/Ascend/pytorch/pull/50311)
+修复落在后续的设备代码生成。
+[2.10 PR !50311](https://gitcode.com/Ascend/pytorch/pull/50311)
 [2.10 PR !50500](https://gitcode.com/Ascend/pytorch/pull/50500)
 
-## reorder 让归约和 cat 识别到同一块数据
-
-取第二路 `mean`。归约结果在 IR 中是 `buf2`，形状为 `[199, 10, 64]`。
-归约按三个坐标 `(b, g, k)` 写入。`cat` 读同一块内存时把后两维合为一维，
-按 `(b, p)` 访问。比如 `g=2, k=7` 对应 `p=135`，两边都访问每行的第 135 个元素
-（从零开始）。
+`mean_y` 的结果在编译器的中间表示里是 `buf2`，形状为 `[199, 10, 64]`。
+求平均后按批号 `i`、小表编号 `g`、列号 `k` 写入。`cat` 读同一块内存时按行号 `i` 和列号 `p` 读取。
+上面的 `5.5` 对应 `i=1, g=1, k=2`，合成列号是 `p=66`，最终都访问距离 `buf2` 开头 706 个元素的位置。
 
 | IR 节点 | 对 `buf2` 的访问 | 物理偏移 |
 | --- | --- | --- |
-| `op2`，归约结果 | 写 `[199, 10, 64]` | `640*b + 64*g + k` |
-| `op5`，cat 的其中一段 | 读 `[199, 640]` | `640*b + p` |
+| `op2`，归约结果 | 写 `[199, 10, 64]` | `640*i + 64*g + k` |
+| `op5`，cat 的其中一段 | 读 `[199, 640]` | `640*i + p` |
 
 `MemoryDep` 记录 buffer 名、访存表达式和每个变量的取值范围。
 常规融合轮直接匹配依赖，`op1_op2` 和 `op5` 的表达式和变量范围不同，日志记录 `no shared data`。
@@ -60,7 +148,10 @@ reorder 轮把 `is_reorder_round=True` 传到最终的 `can_fuse()` 复查，允
 融合后，同一个 program 计算均值，并把同一个值写进均值输出和 `cat` 的对应切片。
 [`fusable_read_and_write()`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L7825-L7859)
 
-## 轴展平漏掉了工作分配和边界检查
+</details>
+
+<details>
+<summary>旧代码怎样分配任务和生成读写地址</summary>
 
 `NPUCombinedScheduling.codegen_combo_kernel()` 为 ComboKernel 成员把迭代组转为
 乘积。出错成员的输出据此选用长度 `127360 = 199 * 640` 的展平轴 `x3`。
@@ -69,31 +160,6 @@ reorder 轮把 `is_reorder_round=True` 传到最终的 `can_fuse()` 复查，允
 设备上用 `x3 // 64` 和 `x3 % 64` 得到输入的 `x1`、`x0`，用 `x3 // 640`
 和 `x3 % 640` 得到 `cat` 的行 `x5`、列 `x4`。
 `cat` 共五段，每行 `3200` 项，所以切片内的写回偏移是 `x4 + 3200*x5`。
-
-![PR !51001 的流程图。展平后旧分块轴 x5 导致 grid 和 autotune 引用不同参数，修复后两者都从 x3 生成。](assets/npu-unified-axis/pr-51001-block-mismatch.png)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```mermaid
-flowchart TD
-    A["先选 split 轴 x5<br/>按 199 行划分 program"] --> B["两种访存拆法统一到 x3<br/>共 127360 个元素"]
-    B -->|修复前| C["活动轴变成 x3、r2<br/>split 仍引用 x5"]
-    B -->|PR 51001| F["把 split 从 x5 迁到 x3<br/>重排序号，清理旧调优计划"]
-    C --> D["grid 和签名要 X5BLOCK_1<br/>autotune 给的是 X3BLOCK_1"]
-    F --> G["grid、签名和 autotune<br/>都使用 X3BLOCK_1"]
-    D --> E["launcher 缺参<br/>派生坐标缺少边界 mask"]
-    G --> H["x3 决定 program 块起点<br/>x3_mask 保护访存"]
-
-    classDef shared fill:#eff6ff,stroke:#4672a9,color:#183153
-    classDef old fill:#fff4eb,stroke:#a76639,color:#522812
-    classDef fixed fill:#eaf8f0,stroke:#398269,color:#194239
-    class A,B shared
-    class C,D,E old
-    class F,G,H fixed
-```
-
-</details>
 
 | 状态 | 工作分块轴 `split_axis` | 活动轴 `sorted_axis` |
 | --- | --- | --- |
@@ -128,12 +194,11 @@ tl.store(out_ptr3 + (x4 + 3200*x5), tmp28, None)
 给 launcher 补一个同名实参仍会让 program 重复处理全量元素，
 尾块的无效位置也可能越界读写。
 
-以 `X3BLOCK_1 = 4096` 说明正确的尾块行为。该成员内部的 program 编号为 `31` 时，
-这一块从 `31 × 4096 = 126976` 开始。输出到 `127360` 为止，所以尾块只剩 `384`
-个有效位置。grid 用 `ceildiv(127360, 4096)` 发射 32 块，每块的循环按自己的块长执行，
-最后一块的 `x3_mask` 屏蔽越界位置。
+</details>
 
 ## 普通 kernel 的影响
+
+普通 kernel 在别的用例里也可能把几种下标合成一个编号，导致分块参数还引用旧的下标。
 
 在同一 Ascend 950PR 和 PyTorch 2.13 环境下，`master` `6ef85dc4bf` 的两张独立小图
 均用 `combo_kernels=False` 和默认 tiling 自然触发。输入是连续 FP16 Tensor，
@@ -167,9 +232,8 @@ RuntimeError: runtime block grid path could not resolve runtime block axis x6
 
 前一个 kernel 用 `tl.program_id(2) * X1BLOCK` 计算块起点，后一个使用
 `tl.program_id(0) * X0BLOCK`。两者的输入 load 都带展平轴的边界 mask。
-原始 `mean + cat` 图关闭自动 ComboKernel 后，普通 kernel 使用
-`{'z': 199, 'y': 10, 'x': 64, 'r': 10}`，保留 `z0, y1, x2, r3`，
-按 `Z0BLOCK` 分行，所以在修复前也通过。
+原始 `mean + cat` 图关闭自动 ComboKernel 后，保留了 `z0, y1, x2, r3` 四个下标。
+普通 kernel 仍按 `Z0BLOCK` 分行，所以这张图在修复前也能跑通。
 
 ## 分块轴迁移和 mask 修复
 
@@ -294,6 +358,7 @@ tl.store(out_ptr3 + (x4 + 3200*x5), tmp28, x3_mask)
 torch_npu `2.13.0.dev20261129`，Triton `3.6.0`，CANN `9.1.0`。
 以同一套 wheel 运行时分别加载基线与修复提交的 `torch_npu._inductor` Python 源码。
 
+下面是 NPU 验证时使用的脚本。它按测试的随机种子生成输入，前面 CPU 示例里指定的 `5.5` 只用于对照位置。
 原输入均为连续 FP16 Tensor。`x` 的 stride 为 `(3840, 384, 64, 1)`，
 `y` 为 `(6400, 640, 64, 1)`，`pad` 为 `(640, 1)`。
 用单独的进程比较开关，避免重新使用已编译代码。

@@ -1,61 +1,163 @@
 ---
-title: PR !51009 在选分块轴前完成 NPU 坐标展平
+title: PR !51009 先给结果统一编号，再给 NPU 分工
 published: false
 ---
 
-# PR !51009 在选分块轴前完成 NPU 坐标展平
+# PR !51009 先给结果统一编号，再给 NPU 分工
 
-分块器需要知道每个设备 program 负责处理哪些元素。融合后的多个访存如果能用同一个展平坐标表示，
-就先确定这个坐标，再决定怎么把工作分给各个 program。这样 stride、分块参数、动态调优计划和访存边界
-都按同一套坐标计算。!51009 基于 `master` 的 `fd356da850` 独立实现，提交为 `a2a7f93b5b`。
+这个用例要算出两张平均值表，再把它们与另一张表横着拼起来。!51009 改的是 NPU 开始计算前，
+编译器怎样把这些工作分给多个任务。
 [Ascend/pytorch PR !51009](https://gitcode.com/Ascend/pytorch/merge_requests/51009)
 
 ## 为什么要调整顺序
 
-原始用例有两个输入，形状分别为 `[199, 10, 6, 64]` 和 `[199, 10, 10, 64]`。两者沿第 2 维求均值，
-把结果都 reshape 成 `[199, 640]`，单独返回两路结果，并在第 1 维拼接 `[pad, a, b, pad, pad]`。
-调度器的 reorder 融合轮发现第二路归约的结果和 `cat` 的一段 copy 访问同一块数据，允许一次计算同时写出两个结果。
-融合后的设备 kernel 仍要为输入和两个输出生成各自正确的地址。
+### 用例
 
-取第二路归约，`x3` 可以统一表示 `199 × 640 = 127360` 个输出元素中的任意一个。
-`r2` 遍历长度为 `10` 的归约维。三个地址可以从同一个 `x3` 还原。
+下面是回归用例里的计算。直接在 CPU 上运行，可以看到三张输出表的大小，以及同一个平均值在两张表里的位置。
+[PR !51009 的原始回归用例](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/test/_inductor/test_combo_kernel_codegen.py#L435-L476)
 
-| 访存 | 坐标和地址 |
+```python
+import torch
+
+
+def fn(x, y, pad):
+    aten = torch.ops.aten
+    mean_x = aten.mean.dim(x, [2])                 # [199, 10, 64]
+    a = aten.reshape.default(mean_x, [199, 640])   # [199, 640]
+    mean_y = aten.mean.dim(y, [2])                 # [199, 10, 64]
+    b = aten.reshape.default(mean_y, [199, 640])   # [199, 640]
+    joined = aten.cat.default([pad, a, b, pad, pad], 1)  # [199, 3200]
+    return a, b, joined
+
+
+generator = torch.Generator().manual_seed(0)
+shapes = ((199, 10, 6, 64), (199, 10, 10, 64), (199, 640))
+x, y, pad = (torch.randn(shape, dtype=torch.float16, generator=generator) for shape in shapes)
+
+# 把 y 的第 2 批、第 2 张小表、第 3 列设成 1 到 10，方便观察这个平均值。
+y[1, 1, :, 2] = torch.arange(1, 11, dtype=y.dtype)
+
+a, b, joined = fn(x, y, pad)
+print(tuple(a.shape), tuple(b.shape), tuple(joined.shape))  # (199, 640) (199, 640) (199, 3200)
+print(b[1, 66].item(), joined[1, 1346].item())              # 5.5 5.5
+```
+
+### 先算两张平均值表，再横着拼
+
+`x` 和 `y` 都是 199 批数据，每批有 10 张小表。`x` 的每张小表有 6 行、64 列，`y` 的有 10 行、64 列。
+在 `y[1, 1, :, 2]` 里，下标从 0 开始，开头两个 `1` 指第 2 批、第 2 张小表，末尾的 `2` 指第 3 列。
+中间的 `:` 取这一列的全部 10 行。用例把它们设成 `1` 到 `10`，方便在结果里跟着这个平均值看。
+
+1. **`mean.dim(y, [2])` 按列求平均。** 编号从 0 开始，参数 `2` 选中 `[199, 10, 10, 64]` 的第三个数字，
+   也就是每张小表的行数。把每列的 10 个数算成 1 个平均值，所以每张小表剩 64 个数。
+   刚才放进去的 `1` 到 `10` 在 `mean_y[1, 1, 2]` 变成 `5.5`。`x` 的同一步每列用 6 个数。
+2. **`reshape.default(mean_y, [199, 640])` 把一批的数据接成一行。** 同一批有 10 组，每组 64 个平均值，
+   接起来就是 `10 × 64 = 640` 列。这个操作只改变怎么看这些数。由 `x`、`y` 算出来的表分别叫 `a` 和 `b`。
+3. **`cat.default([pad, a, b, pad, pad], 1)` 把五段横着拼。** 参数 `1` 选中 `[199, 640]` 的第二个数字，也就是列数。
+   取 `pad`、`a`、`b`、`pad`、`pad` 的第 1 行从左到右接起来，再照这个顺序拼其余各行。
+   `joined` 仍有 199 行，每行变成 `5 × 640 = 3200` 列。最后同时返回 `a`、`b` 和 `joined`。
+
+### 为什么算完一个数就能写进两张表
+
+| 代码里的位置 | `5.5` 在哪里 |
 | --- | --- |
-| 读取第二路归约输入 | `x0 = x3 % 64`，`x1 = x3 // 64`，偏移 `x0 + 64*r2 + 640*x1` |
-| 写第二路均值结果 | 连续写入，偏移 `x3` |
-| 写入 cat 的对应切片 | `x4 = x3 % 640`，`x5 = x3 // 640`，切片内偏移 `x4 + 3200*x5` |
+| `mean_y[1, 1, 2]` | 第 2 批、第 2 张小表的第 3 列算出的平均值 |
+| `b[1, 66]` | 第 2 行第 `64 + 3 = 67` 列。这一行先放了第 1 张小表的 64 个平均值。 |
+| `joined[1, 1346]` | 第 2 行第 `640 + 640 + 67 = 1347` 列。`b` 前面还有 `pad` 和 `a` 两段。 |
 
-原来 `SplitTiling` 先按 `x5` 的 199 行分工。后续 `select_golden_varlist()` 在计算布局时识别出统一轴 `x3`，
-并把 `x5` 等轴移出活动轴。这样 grid 和 kernel 签名继续要求 `X5BLOCK_1`，autotune 却按新的活动轴提交
-`X3BLOCK_1`。即便事后把 block 名迁到 `x3`，分块器在做决定时看到的仍是按行拆开的地址，
-已有的 stride 分类和 grouped autotune 计划也来自旧坐标。!51001 通过迁移 split 轴、清理受影响的计划和修复 mask 处理这个问题。
+求平均这一步用 `mean_y[1, 1, 2]` 来描述位置，拼接步骤则从 `b[1, 66]` 取数。
+编译器第一次直接比较这两种写法，没看出它们指向同一个数。后来它把两边都换算成从 `b` 开头要数过多少个位置，
+就能确认拼接要读的数正是求平均写出的数。这次重新比较就是文档里说的 `reorder` 融合轮。
+编译器把求平均和「把 `b` 放进 `joined`」合进同一段 NPU 代码。它算出 `5.5` 后，直接写到 `b[1, 66]` 和 `joined[1, 1346]`。
+[编译器比较两种位置写法的代码](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L6895-L6975)
+
+### 先分工再改编号，为什么会出错
+
+给 `b` 里的数编号时，可以从第一行左边开始，按 `0、1、2……` 一直数到 `127359`。
+刚才的 `5.5` 在 `b` 的第 2 行第 67 列，所以编号是 `1 × 640 + 66 = 706`。
+知道这个编号，就能算回行和列，找到要写进 `b` 和大表的位置。
+用这一个编号表示整张表，叫作**展平**。
+
+旧代码先按 `b` 的 199 行给 NPU 分工，生成读写代码时才改用整张表的编号。启动程序还在等「每个任务处理多少行」，
+试运行传入的是「每个任务处理多少个平均值」。日志里的 `X5BLOCK_1` 就是缺少的「多少行」参数。
+
+```text
+launcher() missing 1 required positional argument: 'X5BLOCK_1'
+```
+
+!51009 把展平提前，让编译器先知道实际要按什么编号遍历结果，再决定一个任务负责几个数、从哪个位置开始。
+按行分工时，任务从行首开始。按编号分工时，任务也可以从一行中间开始。提前定好编号，编译器就能根据实际的读写位置来选每份任务的大小。
+
+<details>
+<summary>在 NPU 上运行同一个用例</summary>
+
+在 Ascend 950 的 PyTorch 2.13 环境，把这段接在上面的用例后面。编译的还是 `fn`，这里打开了原来触发报错的 ComboKernel 设置。
+
+```python
+import torch_npu
+from torch._inductor import config
+
+
+inputs = tuple(tensor.npu() for tensor in (x, y, pad))
+expected = fn(*inputs)
+with config.patch(
+    combo_kernels=True,
+    combo_kernel_per_subkernel_blocks=True,
+    max_autotune=True,
+    cpp_wrapper=False,
+    compile_threads=1,
+    force_disable_caches=True,
+):
+    actual = torch.compile(fn, fullgraph=True, dynamic=False)(*inputs)
+torch.npu.synchronize()
+torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+```
+
+</details>
+
+<details>
+<summary>对应的代码、参数和地址</summary>
+
+!51009 基于 `master` 的 `fd356da850` 独立实现，提交为 `a2a7f93b5b`。
+旧代码中 `SplitTiling` 先选择长度为 `199` 的行号 `x5`。`select_golden_varlist()` 随后发现可以用长度为 `127360`
+的 `x3` 表示所有输出位置。启动代码和 kernel 签名还在用 `X5BLOCK_1`，autotune 试运行传的是 `X3BLOCK_1`。
+!51001 在这一步把已选分块轴迁到 `x3`，并更新读写边界检查。!51009 在首次分块前就把 `x3` 交给分块器，
+让它按最终的地址选择从哪里切开数据、每次处理多少，并据此生成调优计划。
 [原来的选轴入口](https://gitcode.com/Ascend/pytorch/blob/fd356da8503d22cabd89e148d660bc94df9efdf5/torch_npu/_inductor/codegen/triton.py#L1568-L1593)
-[原来的布局入口](https://gitcode.com/Ascend/pytorch/blob/fd356da8503d22cabd89e148d660bc94df9efdf5/torch_npu/_inductor/codegen/triton.py#L3918-L3936)
-[PR !51001 的分块迁移和 mask](npu-unified-axis-block-mismatch.md)
+[原来在布局分析中执行展平的位置](https://gitcode.com/Ascend/pytorch/blob/fd356da8503d22cabd89e148d660bc94df9efdf5/torch_npu/_inductor/codegen/triton.py#L3918-L3936)
+[PR !51001 的分块迁移和边界检查](npu-unified-axis-block-mismatch.md)
+
+表里的 `x3` 就是从 0 开始的输出编号，`r2` 从 `0` 到 `9`，用于读出要平均的 10 个输入数。
+
+| 操作 | 如何从 `x3` 找到读写位置 |
+| --- | --- |
+| 读第二份输入里要平均的数 | `x0 = x3 % 64`，`x1 = x3 // 64`，偏移 `x0 + 64*r2 + 640*x1` |
+| 写平均值到 `b` | 连续写入，偏移 `x3` |
+| 把同一个平均值写到大表 | `x4 = x3 % 640` 是列号，`x5 = x3 // 640` 是行号。从大表中 `b` 这一段的开头算，偏移 `x4 + 3200*x5`。 |
+
+</details>
 
 ## !51009 的执行流程
 
-分块选择前，编译器先从真实的输出 store 找到可作为基准的轴，再把常用的访存式换成这个轴的表达式来分析。
-在 `mean + cat` 中，分块器直接看到 `x3` 的 127360 个元素。图中的 `split` 决定各 program 的分工，
-`tiling` 决定一个 program 内的向量维和循环。合格的动态普通 kernel 可以在此基础上生成 grouped autotune 计划，
-按运行时形状区间选用相应的分块配置。
+这张图从编译器检查读写位置开始。它确认 `x3` 能表示 `b` 的所有结果位置后，先记下如何从 `x3` 还原输入下标和拼接位置，
+再用这些实际地址决定每份任务负责多少个平均值。每个任务内部还会分批计算；代码中的 `split` 和 `tiling` 分别负责这两层分工。
+有些程序的数据大小在运行时才知道，满足条件时还会为不同的大小准备分工方案，代码中称为 `grouped autotune`。
 
-![PR !51009 的流程图。先确认统一轴并改写分块规划使用的访存式，再从确定的活动轴选择分块，最后生成坐标和边界检查。](assets/npu-unified-axis/pr-51009-tiling-order.png)
+![PR !51009 的流程图。先确定结果编号和实际读写位置，再给 NPU 分工，最后生成启动参数和边界检查。](assets/npu-unified-axis/pr-51009-tiling-order.png)
 
 <details>
 <summary>Mermaid 源码</summary>
 
 ```mermaid
 flowchart TD
-    A["收集 load 和 store 索引"] --> B{"同一轴有多种拆法，且有<br/>唯一同长度的 store 轴？"}
-    B -->|命中| C["确定统一轴 x3<br/>记录子坐标表达式"]
-    B -->|未命中| D["以原始坐标和<br/>访存表达式规划分块"]
-    C --> E["用 x3 改写规划用地址<br/>以 x3 替换子坐标候选"]
-    E --> F["分析 stride 和规约布局<br/>选 split、tiling 和调优计划"]
+    A["收集输入读取的位置<br/>以及结果写出的位置"] --> B{"同一组位置有不同下标，<br/>且写出结果的代码里<br/>能找到唯一的编号方式？"}
+    B -->|满足条件| C["x3 为 b 的所有结果编号<br/>共有 127360 个位置<br/>记下如何还原原来的下标"]
+    B -->|不满足| D["按原来的下标<br/>计算读写位置"]
+    C --> E["用 x3 计算读写位置<br/>把 x3 交给分块器"]
+    E --> F["按实际读写位置分工<br/>决定任务大小和块内计算<br/>按条件准备调优方案"]
     D --> F
-    F --> G["生成 grid、签名和设备循环"]
-    F --> H["生成访存下标及 mask<br/>派生坐标沿用统一轴边界"]
+    F --> G["生成启动参数和设备循环<br/>每份任务从自己的位置开始"]
+    F --> H["生成读取和写入的下标<br/>按实际编号检查边界<br/>本例使用 x3_mask"]
 
     classDef shared fill:#eff6ff,stroke:#4672a9,color:#183153
     classDef unified fill:#eaf8f0,stroke:#398269,color:#194239
