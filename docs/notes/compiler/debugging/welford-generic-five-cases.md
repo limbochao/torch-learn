@@ -72,6 +72,123 @@ InstanceNorm 的当前 PR 基线获胜 `16×256`，统计与输出各 25 轮；�
 全归约最终 TTIR 仍有 3 个 reduce，其中 count 为全 1 向量的归约；静态 count 的进一步折叠
 仍可由 Triton 完成。本次并未将它误记为已经消除。
 
+## 候选扩展的触发范围与通用性审查（2026-12-04）
+
+审查对象为 `48d81c5666` 到 `384733b6be` 的两段新增候选规则。
+结论是：**完整 R tile 是有通用依据的优化方向；当前向量 Welford 规则适用范围相对明确，
+单轴全归约规则覆盖过宽，两者还不能视为对所有触发 kernel 都合理的默认策略。**
+本节只做源码与候选集合审查，没有修改 compiler 分支。
+
+`BLOCK_SUB` 表示一次向量计算使用的块大小，属于编译期参数；`BLOCK` 表示一个 program
+负责的逻辑范围，在当前原生 codegen 中作为运行时参数。一个 program 可以依次处理多个 `BLOCK_SUB`。
+例如 `XBLOCK_SUB=2, XBLOCK=8` 是每次处理 2 行、一个 program 连续处理 4 组；
+改为 `XBLOCK=2` 可以复用同一编译变体，只改变 program 分工。
+这里的“完整 R”指覆盖每个归约轴，不是改变 persistent reduction 分类，也不创建新 template。
+
+### 规则一：单轴全归约补一个完整块
+
+入口为 `runtime/triton_heuristics.py:4112` 的 `_triton_config_npu_index_legacy`。
+必须同时满足：`is_reduction=True`、`is_persistent_reduction=False`、
+`axis_names` 只有一个轴、该轴以 `r` 开头且属于 `tiling_axis`，并且
+`next_power_of_2(size_hint) <= 16384`。
+这里判断的是 codegen 后的轴数，不是 Python 张量 rank；融合、展平后的单归约轴也可能满足条件。
+
+实现复制 `configs[0]`，只把 `R*BLOCK_SUB` 改为该二次幂值，再追加一个候选。
+编译模式、multibuffer、warps 等继承种子配置；去重后可能没有新增编译。
+`full_reduction` 的例子是补 `R0BLOCK_SUB=8192`，让 8192 个元素有机会在一个 R tile 内完成归约。
+
+**该条件没有检查 Welford、A5、静态 shape、连续访存或 dtype。**
+普通 sum/mean/max 等归约只要最终进入这个单轴、非 persistent 路径，也会经过这条规则；
+具体算子是否走该路径仍取决于前端分解与 codegen。SIMD、SIMT_TEMPLATE、SIMT_ONLY 都没有被排除。
+动态轴也可以使用 size hint 触发，此时该 tile 只覆盖 hint 或分组代表值，不能称为覆盖所有运行时 R。
+`_triton_config_npu_index_grouped` 对每个可达 shape 分组调用 legacy 生成器，再跨组去重；
+“最多一个”只约束一次 legacy 调用，不能直接作为所有动态 kernel 的总预算。
+已枚举的单轴二次幂代表值在 FP32 下恰好与已有完整块重复，也说明触发不等于净新增。
+
+### 规则二：向量 Welford 补少量完整 R × 行块
+
+入口为 `runtime/triton_heuristics.py:4169`；外层要求非 persistent reduction，
+并带有 `vectorized_welford_axis` 元数据。
+这个标记由 `codegen/triton.py:1616::_select_vectorized_welford_axis` 产生。
+对本规则涉及的非 persistent 路径，其前置条件是：
+
+- `TORCHINDUCTOR_ENABLE_WELFORD=1`、Ascend950 路径、归约类型为 `welford_reduce`。
+- 调度中其他归约也必须是 Welford；非归约轴是正的静态长度，归约轴长度也是静态整数。
+- 单 R 轴时，所有依赖 R 的访问对 R 的地址导数必须为 1；strided R 保持原有路径。
+- 有可向量化的外轴；选离归约轴最近的外轴作为行轴，并切换到 SIMD。
+
+候选追加还要求：有 R 轴、最后一个 R 轴在 `low_dims` 中、全部 R 轴都参与 tiling、行轴参与 split。
+`low_dims` 是访存分析选出的低维轴集合；它通常依据 stride=1，但分析为空时还有退路，
+不能把这个标记解释为全部多轴访问都严格连续。
+多 R 轴路径没有单 R 路径中同样的逐访问导数检查，也没有把全部 R 展平成一个轴再选块。
+
+先生成每个 R 轴向上取二次幂的完整块；如果原长度与之不同，且每个 R 长度都为
+32 的整数倍或二次幂，再生成一组不 padding 的原长度块。这里的 32 是**元素数**，不是字节数。
+对每组完整 R，枚举行块 1、2，且要求 `行块 × 各 R 块乘积 <= 16384`。
+每种 tile 再搭配每 program 处理 1、4 个行块；其他 split 轴的 program 范围设为 1。
+只继承 `configs[0]` 的编译选项，不再对新 tile 扩展 multibuffer/warps 的笛卡尔积。
+
+因而当前原生静态路径每 kernel 最多追加 8 个调优候选、4 个独立编译变体。
+行块限制、重复候选和现有配置去重会进一步减少它们；不是每个触发 kernel 都增加 4 个变体。
+
+| 用例 | 补充的完整 R tiling | 净新增编译变体 |
+| --- | --- | ---: |
+| groupnorm | 行块 1；R 为 `16×1024` 或 `16×576`。行块 2 超过元素上限 | 2 |
+| groupnorm_large | 行块 1/2；R 为 `32×256` | 2 |
+| instancenorm | 行块 1/2；R 为 8192 或 6400 | 4 |
+| full_reduction | 规则一的 R=8192 | 1 |
+| tail_block | 行块 1/2；R 为 8192。8191 不满足原长度块的对齐规则 | 0，候选已存在 |
+
+例如 InstanceNorm 的 6400 组产生 `(行块, R块)=(1,6400),(2,6400)`；
+行块 2 又分别配 `XBLOCK=2,8`。它们共享 `2×6400` 的编译结果，
+运行时比较每 program 做 1 组还是 4 组更快。
+
+### 哪些方面通用，哪些方面还不合理
+
+完整 R 规则依据轴、长度和布局，不按算子名或测试 shape 分支；独立 `var_mean`、
+LayerNorm、GroupNorm、InstanceNorm 及其融合尾部，只要产生相同的 Welford 结构就可能受益。
+它修补了已有筛选的偏向：`bounded` 优先保留 R tile 128..4096、各 R 轴均整除的候选，
+从而可能排除完整 R。完整块能够减少 R 循环，并给统计与输出间的输入复用创造条件。
+这些是通用依据，但不保证所有触发 kernel 都有性能收益。
+
+当前仍有以下需要处理的边界：
+
+1. **单轴规则跨越了已验证范围。** 不同 reduction 的状态数、dtype、kernel type 和芯片资源不同，
+   不能统一按 16384 个元素判断适用性。源码枚举确认，`SIMT_ONLY` 的 FP32 单轴 8192
+   也会新增完整块，即 32 KB；而原 `TileGenerator.add_to_configs` 明确过滤超过 8 KB 的该模式 tile。
+   追加发生在该过滤之后，绕过了已有约束。这是候选约束不一致的证据，不是已复现的设备执行错误。
+2. **元素数不是 UB 或寄存器需求。** 两条规则均在 TileGenerator 生成之后直接追加，
+   没有重新经过其 `valid_tile_numel` 等准入检查。向量规则也不评估 dtype、统计状态、
+   融合表达式的临时量和实际 buffer 生命周期。此前 GN 的 `1×16×1024` 已实际编译失败，
+   足以说明大小上限不能保证可编译；现有证据尚未把失败根因确定为 UB 溢出。
+3. **不能假设旧候选始终保留。** `FAST_RUN_WITH_MAX_TILING_NUM` 取候选列表末尾 N 项；
+   追加在末尾会替换原先参与比较的配置。本地枚举 InstanceNorm、N=1/2/4 时均确认旧变体被挤掉。
+   deterministic reduction 路径还会跳过测速并选择最大 tile；新增大块可能直接改变最终选择。
+4. **固定常数缺少成本判断。** 行块 1/2、program 分组 1/4、32 元素对齐、16384 元素上限
+   是有界启发式，不是硬件合法性或收益的证明。比如 6400 padding 到 8192 增加 28% 元素，
+   `16×576` padding 到 `16×1024` 增加 77.8%；当前没有比较 padding 比例与编译收益。
+   对齐原长度也是候选许可条件，仍需后端支持和实际精度验证。
+5. **其他 codegen/tuner 契约需要明确。** scalar 追加位于 `_remap_fallback_block_subs` 之后，
+   对满足单轴条件且要求 no-linear remap 的元数据会重新引入 `_SUB` 键；
+   这不是该 fallback 原本的 BLOCK 参数契约，需检查或排除，不能直接套用原生路径结论。
+   FastA/成本模型也可能参与后续候选选择，本次枚举与计时不覆盖这些模式。
+
+普通 pointwise、persistent reduction 不触发两条新增规则；combo 子 kernel 元数据走独立入口。
+动态、混合归约、单轴 strided reduction 不满足向量规则的前置条件，但单轴全归约规则仍需单独判断。
+“保留旧候选再 autotune”在默认路径可以降低运行退化的可能性，无法消除编译开销、
+资源失败、测速误选及数值归约顺序变化，也不覆盖上面的快速截断和 deterministic 行为。
+
+建议保留完整 R 的通用思路，先把单轴路径限制到具有明确静态边界、编译模式与合法性证据的范围，
+新增 tile 统一经过设备、dtype、资源与参数契约检查，再按独立编译变体预算决定追加或替换。
+不要把 sum/max 的潜在收益或其他芯片的适用性当作已验证结论。
+后续验证应覆盖纯统计与融合输出、单/多 R、非二次幂与尾块、不同 dtype、大小边界，
+并专门检查快速截断和 deterministic；动态、SIMT、no-linear 若继续纳入范围，也需各自的验证。
+
+本地直接执行保留源码中的 TileGenerator 与候选函数，使用 Config/硬件属性替身，
+两种策略下的五个实际 DSL 候选数均与远程审计一致；另做边界元数据枚举，
+结果见 [候选范围审计](../../../../artifacts/welford-generic-five-cases/candidate-scope-audit.json)。
+它证明的是候选生成行为，不证明每组人工元数据都能由前端产生，也不代替 NPU 编译、精度或性能验证。
+
 ## 候选扩展对编译成本的影响（2026-12-04）
 
 新增候选存在冷编译成本，不能只按运行性能评价。这里区分两个数量：
@@ -93,9 +210,9 @@ PR 基线 `48d81c5666` 与保留版本 `384733b6be` 的实现，得到下表。
 
 源码依据在保留版本 `torch_npu/_inductor/runtime/triton_heuristics.py`：
 
-- `_triton_config_npu_index_legacy`：向量 Welford 只从一个种子配置扩展，最多两种完整 R、
+- `_triton_config_npu_index_legacy`：当前原生静态向量 Welford 只从一个种子配置扩展，最多两种完整 R、
   两种行块、两种运行时分组；合计最多新增 8 个候选、4 个编译变体，去重后可能更少。
-  标量全归约另加至多一个完整 R 变体。限制 `行块 × R 块 <= 16384` 是 tile 大小约束，
+  标量全归约每次 legacy 调用另加至多一个完整 R 变体。限制 `行块 × R 块 <= 16384` 是 tile 大小约束，
   并不代表编译耗时也有相同上限。
 - `build_candidate_plan`、`strip_runtime_blocks_from_cfg`、`_precompile_variant_configs`：
   去掉运行时 BLOCK 与镜像 `split_blocks` 后建立编译键，只编译去重后的变体。
