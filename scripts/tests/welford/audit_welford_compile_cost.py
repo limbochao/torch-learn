@@ -126,6 +126,11 @@ def worker(args):
         row["compile_events"] = events
         save(output / "report.json", report)
 
+    if args.compile_only:
+        report["completed"] = True
+        save(output / "report.json", report)
+        return
+
     values = module.get_args()
     torch.npu.synchronize()
     started = time.perf_counter()
@@ -153,6 +158,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--count-only", action="store_true")
+    parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--wrapper", type=Path)
     parser.add_argument("--policy-revision")
     args = parser.parse_args()
@@ -183,6 +189,8 @@ def main():
                 ]
                 if args.count_only:
                     command.append("--count-only")
+                if args.compile_only:
+                    command.append("--compile-only")
                 with job.with_suffix(".log").open("w") as log:
                     subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
                 result = json.loads((job / "report.json").read_text())
