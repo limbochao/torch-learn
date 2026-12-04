@@ -8,6 +8,7 @@ excluding Dynamo/AOT graph tracing and Python/NPU startup.
 
 import argparse
 import ast
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -115,6 +116,17 @@ def worker(args):
     if args.count_only:
         return
 
+    device_cores = None
+    if args.device_info:
+        info = json.loads(args.device_info.read_text())["DeviceInfo"]
+        if len(info) != 1:
+            raise RuntimeError("Expected one device in the recorded profiler info")
+        device_cores = (int(info[0]["ai_core_num"]), int(info[0]["aiv_num"]))
+        if min(device_cores) <= 0 or any(cores != device_cores[1] for cores in recorded_vector_cores):
+            raise RuntimeError("Recorded profiler core counts disagree with kernel DSL")
+        report["backend_device_cores"] = device_cores
+        report["device_info_sha256"] = hashlib.sha256(args.device_info.read_bytes()).hexdigest()
+
     for tuner, row in zip(tuners, report["kernels"]):
         events = []
         original = tuner._precompile_config
@@ -133,8 +145,11 @@ def worker(args):
                 event["seconds"] = time.perf_counter() - started
                 events.append(event)
 
+        from triton.backends.ascend.driver import NPUUtils
+        core_query = (patch.object(NPUUtils, "get_device_core", return_value=device_cores)
+                      if device_cores else nullcontext())
         started = time.perf_counter()
-        with patch.object(tuner, "_precompile_config", timed_compile):
+        with core_query, patch.object(tuner, "_precompile_config", timed_compile):
             tuner.precompile(warm_cache_only=True)
         row["compile_wall_s"] = time.perf_counter() - started
         row["compile_work_s"] = sum(event["seconds"] for event in events)
@@ -176,6 +191,7 @@ def main():
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--count-only", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--device-info", type=Path, help="Recorded profiler info.json for backend core queries")
     parser.add_argument("--wrapper", type=Path)
     parser.add_argument("--policy-revision")
     args = parser.parse_args()
@@ -184,6 +200,8 @@ def main():
     repo = Path(__file__).resolve().parents[3]
     if args.output_dir.resolve().is_relative_to(repo) or args.rounds < 1:
         parser.error("Use an output directory outside torch-learn and positive rounds")
+    if args.device_info and not args.compile_only:
+        parser.error("--device-info is supported only with --compile-only")
     if args.wrapper:
         worker(args)
         return
@@ -208,6 +226,8 @@ def main():
                     command.append("--count-only")
                 if args.compile_only:
                     command.append("--compile-only")
+                if args.device_info:
+                    command.extend(("--device-info", str(args.device_info)))
                 with job.with_suffix(".log").open("w") as log:
                     subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
                 result = json.loads((job / "report.json").read_text())
