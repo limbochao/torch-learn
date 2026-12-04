@@ -17,7 +17,11 @@
 | `test_welford_norm_perf_cuda.py` | 对应的 CUDA 性能脚本，独立运行相同的 75 项用例 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 
-新版两个固定 LayerNorm 都有 8192 行、每行归约 8192 个元素。modelE1、qcv3 dual、cvr_stack 和 union 系列的 LayerNorm 宽度统一为 8192。用例名保留原始模型标识，实际输入形状和归约长度以构造函数及汇总表为准。
+两个固定 LayerNorm 都有 8192 行，每行归约 8192 个元素。NPU 和 CUDA 使用相同的输入布局与算子链。
+modelA 由 `(y0, 512, 64, 16)` 视图转为 `(y0, 64, 8192)` 做 LayerNorm。
+modelE1 和 qcv3 dual 以 `(y0, 1024, 80, 8)` 重排归约数据，LayerNorm 的输入为 `(y0, 80, 8192)`。
+cvr_stack 和 union 系列的 LayerNorm 宽度同为 8192，union_ln_mm 的权重以 `(768, 8192)` 存储，转置后参与矩阵乘。
+用例名保留原始模型标识，实际输入形状和归约长度以构造函数及汇总表为准。
 
 四个 DJW 用例在两端都启用 `fullgraph=True`，分别是 `zj_djw_multi2ln_64_1`、`zj_djw_multi2ln_64_64`、`zj_djw_multi4ln_32_32`、`zj_djw_multi4ln_64_64`。
 
@@ -50,7 +54,7 @@ CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志
 仅执行全规约时改用 `-k full_reduction`。只运行 10 个固定场景时使用 `-k 'not TC_LNINT_PERF_'`。
 
 两端都在当前目录的 `result_*/` 下按相同的列写 `perf_summary.csv`，逐算子日志使用相同的字段。
-CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，计时为 10 次有效 forward 的平均设备耗时。
+CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，将 10 次有效 forward 的设备 kernel 耗时之和除以 10。
 
 ## NPU 单项核验
 
@@ -73,9 +77,8 @@ instancenorm instancenorm_large full_reduction tail_block
 ### 运行当前 NPU 性能标准
 
 在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
-开启组设 `TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`，
-采集 eager 和开启数据。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，
-单独采集关闭数据。每次切换后启动新的 pytest 进程。
+默认开启 Welford，采集 eager 和 Inductor。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、
+`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，单独采集 Inductor。每次切换后启动新的 pytest 进程。
 
 ```bash
 test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
@@ -86,6 +89,7 @@ python -m pytest -q -s "$test_file"
 
 默认执行全部 75 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
 开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
+NPU 以 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10，得到每次 forward 的设备耗时。
 
 ### 核验入口输出
 
