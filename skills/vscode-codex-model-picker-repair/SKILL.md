@@ -1,105 +1,96 @@
 ---
 name: vscode-codex-model-picker-repair
 description: >-
-  Diagnose and repair missing Fast/Ultrafast speed options or reasoning-effort levels in the VS Code Codex extension.
-  适用于自定义 provider、本地模型目录、配置被覆盖，以及 Max/Ultra 不显示或思考等级回退的排查与修复。
-  不用于推理性能调优或为服务商开通模型权限。
+  Repair missing Fast/Ultrafast speed options and Max reasoning in VS Code Codex 26.51201.41126.
+  适用于该版本自定义 provider 的模型目录丢失、速度选项被登录状态过滤，以及 Max 不显示或选择后回退。
+  包含元数据诊断、界面补丁和缓存刷新；不用于开通服务商权限或推理性能调优。
 ---
 
 # VS Code Codex 模型选项修复
 
-恢复指定模型应有的速度或思考等级选项，用实际 `model/list` 验证修复结果。
-用户只问原因时先诊断；已经要求修复时，在授权范围内备份、修改并验证。
+本 skill 只维护当前验证版本 **`openai.chatgpt 26.51201.41126`**，产物为 Linux x64 remote extension。
+先确认实际运行版本；其他版本需要重新分析并更新本 skill，不套用此版本的压缩代码补丁。
+用户已要求修复时，直接在授权范围内备份、修改和验证。
 
-## 关键字段
+修复涉及两层：app-server 返回的模型能力，以及插件决定哪些能力能进入菜单的过滤逻辑。
+`model/list` 正确不能证明界面已修好。本版本的速度修复覆盖三处登录状态判断；
+Max 修复位于全局 `enabledReasoningEfforts`，让模型列表和最终菜单使用相同的启用集合。
 
-| 含义 | 模型目录 JSON | app-server `model/list` | 配置中的选择 |
-| --- | --- | --- | --- |
-| 可选速度档位 | `service_tiers` | `serviceTiers` | `service_tier` |
-| 可选思考等级 | `supported_reasoning_levels` | `supportedReasoningEfforts` | `model_reasoning_effort` |
-| 默认思考等级 | `default_reasoning_level` | `defaultReasoningEffort` | 可被显式选择覆盖 |
-| 默认速度档位 | `default_service_tier` | `defaultServiceTier` | 可被显式选择覆盖 |
+## 1. 确认运行环境和有效配置
 
-- Fast 在已验证版本中使用服务档位 ID `priority`，Ultrafast 使用 `ultrafast`。
-- `ultra` 是思考等级，`ultrafast` 是速度档位；二者位于不同字段。
-- 声明可选项与设置默认选择分别处理。只补菜单选项时，保留用户当前的模型、速度和思考等级。
-- 支持等级按模型核实。当前模型的字段名与示例见
-  [references/model-catalog.md](references/model-catalog.md)。
+- 从运行中 Codex 进程的 executable 确定 extension 目录，读取 `package.json` 核对版本。
+  常见目录是 `~/.vscode-server/extensions/openai.chatgpt-*` 或 `~/.vscode/extensions/openai.chatgpt-*`；
+  目录名排序不能证明哪个正在运行。Remote SSH / WSL 的配置应在实际 extension host 环境读取。
+- `$CODEX_HOME` 未设置时使用 `~/.codex`。关注 `model`、`model_provider`、`model_catalog_json`、
+  `service_tier`、`model_reasoning_effort`、profile，并用 `config/read` 确认生效值。
+- 只输出目标字段和目标模型。完整 TOML 可能有凭证，模型记录可能包含长提示词，
+  不打印完整配置或模型记录，不将其复制到仓库。配置备份放在仓库外并限制访问权限。
 
-## 确认插件与配置来源
-
-1. 确认是本机 VS Code、Remote SSH 还是 WSL。在运行 Codex extension host 的环境检查配置与模型目录。
-2. 确认实际使用的插件版本和 Codex binary。常见安装目录为
-   `~/.vscode/extensions/openai.chatgpt-*` 与 `~/.vscode-server/extensions/openai.chatgpt-*`。
-   读取 `package.json` 的版本，结合运行进程的 executable 确认；目录名排序不能证明哪个版本正在运行。
-3. 检查 `$CODEX_HOME`，未设置时使用 `~/.codex`。关注 `config.toml` 中的
-   `model`、`model_provider`、`model_catalog_json`、`service_tier`、`model_reasoning_effort` 和所选 profile。
-   工作区配置、启动参数或恢复的会话也可能影响选择，用 `config/read` 对照实际生效值。
-4. 检查模型目录的来源。它可能是 `model_catalog_json` 指向的文件、provider 提供的目录，或客户端缓存。
-   `models_cache.json`、`cc-switch-model-catalog.json`、`model-capabilities.speed.json` 是已见过的文件名，
-   不要仅凭文件存在就认定正在使用它。
-
-只输出上述相关字段及目标模型。完整配置可能含凭证，完整模型记录可能包含很长的提示词；
-不要直接 `cat config.toml`、整条打印模型记录或复制到仓库。配置和诊断备份保存在仓库外。
-
-## 读取实际模型列表
-
-使用 bundled helper 启动一个临时 app-server，读取配置与目标模型元数据：
+使用插件自己的 binary 运行诊断：
 
 ```bash
 python3 <skill-dir>/scripts/inspect_model_picker.py \
-  --codex <extension-dir>/bin/<platform>/codex \
+  --codex <extension-dir>/bin/linux-x86_64/codex \
   --cwd <workspace-dir> \
   --model gpt-6.2-sol
 ```
 
-`--model` 可重复。`--provider` 可用于读取不同于默认配置的会话 provider。
-脚本只发出初始化、`config/read`、`model/list` 请求，退出时清理自己启动的进程。
-它不创建对话或发起模型推理，app-server 自身仍可能刷新缓存和日志。
-独立进程反映当前磁盘配置；不能代替 VS Code 内已有进程或会话状态的检查。
+`--model` 可重复，`--provider` 可指定会话 provider。脚本启动临时 app-server，读取
+`config/read`、`account/read`、`configRequirements/read` 和 `model/list`，只输出相关字段，退出时清理子进程。
+不创建会话或发起推理；app-server 仍可能刷新自身缓存和日志。独立进程反映磁盘配置，不能代表已有窗口状态。
 
-根据结果选择后续操作：
+## 2. 按证据修复模型能力和 UI
 
-- `serviceTiers` 缺目标速度，或 `supportedReasoningEfforts` 缺目标等级：核对模型能力来源，再补正确的声明。
-- JSON 文件已有声明，`model/list` 仍缺失：先检查有效目录、provider、profile 和启动参数，不继续叠加字段。
-- `model/list` 正确但界面缺失：检查插件是否读旧进程、缓存、不同 provider 或经过 UI 过滤。
-  必要时执行 `Developer: Reload Window`，再选目标模型核对菜单。
-- 等级可见但选择后回退：核对保存值是否在该模型的支持列表内，以及已有会话是否保留另一选择。
-  单独改 `default_reasoning_level` 不会强制覆盖有效的显式选择。
+| 证据 | 处理 |
+| --- | --- |
+| `model/list` 缺速度或推理等级 | 按 [模型目录](references/model-catalog.md) 修复声明与配置入口 |
+| JSON 有声明，`model/list` 缺失 | 核对实际目录、provider、profile、启动参数和配置是否被重写 |
+| 模型能力完整，速度菜单缺失 | 检查三个登录状态过滤点以及 `configRequirements/read` |
+| 速度恢复，Max 仍缺失 | 修复全局启用集合；只改 `Xvtr` 模型过滤仍会在菜单中被再次过滤 |
+| 等级可见，选择后回退 | 检查保存值、模型支持列表、启用集合及 `hI9J.MW` 的选择结果 |
 
-需要判断客户端逻辑时，在实际插件的 `webview/assets` 和 `out` 中用 `rg -l` 搜索
-`serviceTiers`、`supportedReasoningEfforts`、`defaultReasoningEffort`。
-对压缩 JS 只提取命中位置附近的短片段；不要固定使用旧版本的文件哈希或压缩函数名。
+Fast 对应 `priority`，Ultrafast 对应 `ultrafast`；`ultra` 是推理等级。
+声明可选项时保留当前模型、速度、推理等级和默认值。详情见
+[模型目录](references/model-catalog.md)。
 
-## 修复模型目录
+当前自定义 provider 的已观察状态是 `account: null`、`requiresOpenaiAuth: false`，
+前端 `authMethod: null`、`requiresAuth: false`。不能把所有自定义 provider 都假设成 `apikey`。
+补丁允许 API key 或明确不要求 OpenAI 登录的状态继续检查速度能力，保留管理配置中的速度限制。
 
-1. 在 Codex 配置目录下建立本次备份，记录文件路径、原值和修改时间。含凭证的配置备份保持私有权限。
-2. 优先修改已生效且由用户维护的模型目录。没有此目录时，可以从当前可信目录或缓存提取完整 `models`
-   数组，保存为独立 JSON，再通过 `model_catalog_json` 使用。保留各模型的其他元数据。
-   缓存可能被刷新，不把只修改 `models_cache.json` 当作持久修复。
-3. 用精确 `slug` 找到模型，仅补本次需要的字段或列表项。保留原有档位、描述和其他模型，避免重复条目。
-   速度与思考等级的 JSON 示例见 [references/model-catalog.md](references/model-catalog.md)。
-4. 若需要启用模型目录，在配置的正确作用域写入绝对路径。顶层键应位于第一个 `[table]` 之前，避免误写到
-   provider、profile 或其它 section 内；已有同名键时就地更新。
-5. 如果配置在操作期间被插件或 CC Switch 改写，重新读取当前版本，再合并目标字段。
-   不用旧备份整份覆盖新配置。只有复现出切换会丢配置时，再排查实际生成配置的来源。
+执行 UI 修复前阅读 [当前版本的过滤点与验证](references/extension-ui.md)，然后预览补丁：
 
-现有 `additional_speed_tiers: ["fast"]` 是另一字段。已验证版本从 `service_tiers` 提供 Ultrafast，
-不要未经 schema 验证就向 `additional_speed_tiers` 填入 `ultrafast`。
+```bash
+python3 <skill-dir>/scripts/patch_picker.py \
+  --extension <active-extension-dir> \
+  --node <node-executable>
+```
 
-官方模型的开通条件变化时，查看
-[速度文档](https://learn.chatgpt.com/docs/agent-configuration/speed) 和
-[模型文档](https://learn.chatgpt.com/docs/models)。自定义 provider 的实际支持以其接口或验证结果为准。
-补本地声明可以恢复菜单；它不能授予服务端权限或证明推理已经加速。
+脚本校验版本和代码锚点，检查 JS 语法，默认不写文件。匹配后加 `--apply` 执行。
+已授权修复时无需为这一步再次请求许可。Node 不在 PATH 时使用 VS Code server 自带的 `node`。
 
-## 验证与交付
+脚本修复 `ipV4`、`G4w3`、`U3e` 的速度过滤和 `Q3tq.pN` 的本地 Max 启用集合；
+不会给不支持 Max 的模型添加能力，也不会修改 ChatGPT 账号的云端推理偏好。
+该本地补丁会持续将 Max 纳入可见集合。若用户以后要求隐藏 Max，应撤销这项补丁。
 
-- 解析修改后的 TOML、JSON，并对照备份检查语义差异仅限目标字段。
-- 对比修复前后的 `model/list`。预期档位应出现在 `serviceTiers[].id`，预期等级应出现在
-  `supportedReasoningEfforts[].reasoningEffort`，默认等级应属于支持列表。
-- 可以先用 `--catalog <candidate.json>` 验证候选目录。该参数只影响诊断子进程；写入正式配置后，
-  必须再运行一次不带 `--catalog` 的检查，确认持久配置生效。
-- 说明改动文件、验证到的可选项，以及是否还需重载窗口。区分“元数据验证通过”“界面已确认”
-  和“服务商实际执行已确认”，只报告实际完成的部分。
+补丁会在 Codex 配置目录的 `backups/` 中保存原文件和 manifest，为变更后的 async chunk 生成新哈希文件名，
+更新 runtime 映射，再更新 HTML 入口。匹配失败时停止写入并检查实际代码，不做宽泛的字符串替换。
 
-回退时恢复本次改变的字段；若期间发生其他修改，按当前文件合并，保留用户后续选择。
+## 3. 验证和交付
+
+1. 如果改过模型目录或配置，解析 TOML/JSON、核对目标差异，再运行不带 `--catalog` 的诊断，
+   确认正式配置返回预期速度和推理等级。
+2. 用 [verify_picker.mjs](scripts/verify_picker.mjs) 执行插件实际模块，验证速度过滤、Max 菜单和选择：
+
+   ```bash
+   <node-executable> <skill-dir>/scripts/verify_picker.mjs <active-extension-dir>
+   ```
+
+   脚本从当前 HTML/runtime 找到实际资源；使用合成模型和受控状态，不读取凭证、不发起推理。
+   它也检查管理配置仍可禁止速度选项，以及未支持 Max 的模型不会被加上 Max。
+3. 执行 `Developer: Reload Window` 后打开目标模型菜单。extension host 缓存了 HTML，
+   仅改磁盘文件或关闭侧栏不能保证旧窗口已加载补丁。若无法操作界面，明确请用户重载并确认。
+4. 分别报告元数据、实际 UI 函数验证和用户界面确认的结果。函数验证不等同于已看见菜单，
+   本地声明和 UI 补丁也不证明服务商已执行相应速度或推理等级。
+
+回退时按补丁 manifest 恢复原 HTML/runtime/chunk 与 host 文件；文件若有后续改动，先核对差异。
+模型目录和配置按字段回退，不整份覆盖用户后续选择。扩展更新会替换安装产物，届时重新核对运行版本。

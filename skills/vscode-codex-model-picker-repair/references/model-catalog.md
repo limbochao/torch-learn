@@ -1,30 +1,26 @@
-# 模型目录字段与修复实例
+# 26.51201.41126 模型目录
 
-修改模型目录或解释界面回退时读取本文件。
+仅在 `model/list` 缺少预期能力或配置入口丢失时修改模型目录。
+元数据完整而菜单缺失时，转到 [UI 过滤修复](extension-ui.md)。
 
-## 速度声明
+## 字段映射
 
-在目标模型的现有 `service_tiers` 中保留其他项，并补缺少的条目。示例使用中性描述，避免承诺速度倍数：
+| 含义 | 目录 JSON | app-server `model/list` | 配置中的选择 |
+| --- | --- | --- | --- |
+| 可选速度 | `service_tiers` | `serviceTiers` | `service_tier` |
+| 可选推理等级 | `supported_reasoning_levels` | `supportedReasoningEfforts` | `model_reasoning_effort` |
+| 默认推理等级 | `default_reasoning_level` | `defaultReasoningEffort` | 可被显式选择覆盖 |
+| 默认速度 | `default_service_tier` | `defaultServiceTier` | 可被显式选择覆盖 |
+
+以下是已观察到的 GPT-6.2 Sol 字段片段，不能替代完整模型记录，也不代表其他模型的能力：
 
 ```json
 {
+  "slug": "gpt-6.2-sol",
   "service_tiers": [
     {"id": "priority", "name": "Fast", "description": "Faster responses"},
     {"id": "ultrafast", "name": "Ultrafast", "description": "The fastest available responses"}
   ],
-  "additional_speed_tiers": ["fast"]
-}
-```
-
-这是字段片段，不能单独替代完整模型记录。当前已验证插件用 `serviceTiers` 构造速度菜单，
-客户端会另外提供 Standard。`additional_speed_tiers` 的允许值和用途应以实际版本 schema 为准。
-
-## 思考等级声明与默认值
-
-目录中的等级条目使用 `effort`，而 app-server 输出中使用 `reasoningEffort`：
-
-```json
-{
   "supported_reasoning_levels": [
     {"effort": "low", "description": "Light reasoning"},
     {"effort": "medium", "description": "Balanced reasoning"},
@@ -37,59 +33,28 @@
 }
 ```
 
-这些值来自此次观察到的 GPT-6.2 Sol 能力记录，不代表所有模型均支持。默认 `low` 仅为示例，
-修复缺失等级时保留原默认值，除非用户同时要求调整。不要把 `ultrafast` 加入思考等级。
+`priority` 显示为 Fast，`ultrafast` 为速度档位，`ultra` 为推理等级。客户端另外提供 Standard。
+本版本由 `service_tiers` 提供速度选项；保留原有 `additional_speed_tiers`，无需向其中填 `ultrafast`。
+默认 `low` 仅为记录示例，修复缺失等级时保留原默认值和当前选择。
 
-观察到的插件选择逻辑可概括为：
+## 目录和配置入口
 
-```text
-已保存的等级属于当前模型支持列表 -> 使用已保存等级
-否则 -> 使用当前模型的默认等级
-```
+1. 先备份并确认实际配置来源。优先修改 `model_catalog_json` 指向的用户维护目录。
+   若无独立目录，可从当前可信目录或缓存提取完整 `models` 数组，保存为 `{"models": [...]}`。
+   不把仅修改 `models_cache.json` 当作持久修复。
+2. 按精确 `slug` 只补缺少的条目，保留其他字段和模型，避免重复档位或等级。
+3. 顶层配置入口使用绝对路径：
 
-例如支持列表漏了 `max`，但配置保存了 `model_reasoning_effort = "max"`，界面可能回退到默认 `low`。
-若支持列表已经包含 `max`，只把默认等级改为 `low`，有效的已保存 `max` 仍可能优先。
-这个例子用于解释客户端逻辑；本次会话实际修复的是速度声明。
+   ```toml
+   model_catalog_json = "/absolute/path/to/model-capabilities.speed.json"
+   ```
 
-## 配置入口
+   新增顶层键应位于第一个 `[table]` 前，避免误落入 provider/profile section。
+   修改前再次读取配置，防止插件或 CC Switch 刚重写了文件；合并目标字段，不整份恢复旧配置。
+4. 可以用诊断脚本的 `--catalog <candidate.json>` 检查候选目录，但该参数只作用于临时子进程。
+   正式配置写入后再运行不带该参数的检查，确认 `serviceTiers[].id` 和
+   `supportedReasoningEfforts[].reasoningEffort` 正确，默认等级在支持列表中。
 
-下面是顶层配置片段。将示例路径替换为目标机器上的绝对路径；保留原文件其余内容：
-
-```toml
-model_catalog_json = "/absolute/path/to/model-capabilities.speed.json"
-```
-
-`model`、`model_provider`、`model_reasoning_effort` 和 `service_tier` 另有用途。
-恢复选项只需修改目录及其入口，不必同时修改当前选择。
-如果用户明确要求设置默认选择，例如 Max 和 Ultrafast，则分别修改
-`model_reasoning_effort = "max"` 与 `service_tier = "ultrafast"`，并验证有效配置及支持列表。
-
-## 2026-12-03 的验证证据
-
-环境为 Linux VS Code remote extension `openai.chatgpt-26.51123.101703-linux-x64`，使用自定义 provider。
-目标为 `gpt-6.2-sol`。
-
-| 观察 | 结果与处理 |
-| --- | --- |
-| 本地独立模型目录 | Sol 仅有 `priority`，另一个模型已有 `ultrafast` |
-| 排查期间配置变化 | `model_catalog_json` 消失，需要按最新磁盘状态重新判断 |
-| 修复前 `model/list` | Sol 的 `serviceTiers` 仅含 `priority` |
-| 修复 | 给 Sol 补 `ultrafast`，恢复顶层 `model_catalog_json` 指向独立目录 |
-| 修复后 `model/list` | Sol 返回 `priority` 和 `ultrafast` |
-| 语义差异核对 | 只增加目标模型的一项服务档位和配置中的模型目录入口 |
-
-代码佐证来自实际安装插件的压缩产物：
-
-- `webview/assets/app-initial-*.js` 中读取 `model.serviceTiers` 并逐项映射为速度菜单。
-- 同类产物中读取 `supportedReasoningEfforts`，检查保存的 `reasoningEffort`，否则采用
-  `defaultReasoningEffort`。
-- `out/extension.js` 中存在向 app-server 请求 `model/list` 的调用。
-
-以上证明了本地目录到客户端元数据的修复；没有通过发起推理测量服务商的 Ultrafast 延迟。
-后续版本应重新搜索字段定位，不能依赖这些文件名的哈希、压缩函数名或行号。
-
-官方参考用于核对产品行为和当前支持条件：
-
-- [Fast and Ultrafast modes](https://learn.chatgpt.com/docs/agent-configuration/speed)
-- [Models](https://learn.chatgpt.com/docs/models)
-- [ChatGPT and Codex changelog](https://learn.chatgpt.com/docs/changelog)
+用户仅要求恢复选项时，不同时修改 `model_reasoning_effort` 或 `service_tier`。
+若已保存 `max`，但客户端过滤后的支持列表或启用集合没有 `max`，选择可能退回模型默认等级。
+改变 `default_reasoning_level` 不能解决本版本的 Max 可见性过滤。

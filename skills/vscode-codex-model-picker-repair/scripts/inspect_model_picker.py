@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Read Codex model picker metadata without starting a conversation or changing config.
+"""Read Codex 26.51201.41126 model, auth, and speed requirement metadata.
 
 Use --codex to select the VS Code extension's binary. --catalog overrides the
-catalog only for the diagnostic child process. Requires Python 3.10 or later.
+catalog only for the diagnostic child process. No conversation or config writes.
+Requires Python 3.10 or later.
 """
 
 import argparse
@@ -126,6 +127,9 @@ def inspect(args):
         })
         server.send({"method": "initialized", "params": {}})
         config = server.request("config/read", {"includeLayers": False, "cwd": str(cwd)})["config"]
+        account = server.request("account/read", {})
+        requirements = server.request("configRequirements/read", None)
+        features = (requirements.get("requirements") or {}).get("featureRequirements") or {}
         provider = args.provider or config.get("model_provider") or "openai"
         matches = []
         found = set()
@@ -153,6 +157,14 @@ def inspect(args):
             "queried_provider": provider,
             "catalog_override": str(catalog) if catalog else None,
             "config": select_fields(config, CONFIG_FIELDS),
+            "account": {
+                "type": (account.get("account") or {}).get("type"),
+                "requiresOpenaiAuth": account.get("requiresOpenaiAuth"),
+            },
+            "speed_requirements": {
+                "supportsIndependentSpeedModes": requirements.get("supportsIndependentSpeedModes"),
+                "featureRequirements": select_fields(features, ("fast_mode", "ultrafast_mode")),
+            },
             "catalog": catalog_summary(config.get("model_catalog_json"), wanted),
             "models": matches,
             "missing_models": missing,
