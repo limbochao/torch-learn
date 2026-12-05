@@ -95,7 +95,88 @@ print(b[1, 66].item(), joined[1, 1346].item())              # 5.5 5.5
 
 [`fusable_read_and_write()`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L7825-L7859)
 
-## 2. 故障现象：缺少 `X5BLOCK_1` 只是最后一层
+## 2. 这段代码在 codegen 的什么位置
+
+一句话定位：`_apply_guarded_expansions()` 位于 NPU codegen 的 **kernel 轴规划阶段**，不是 Scheduler 的融合判定，也不是最后把 Triton 语句拼成源码的发射阶段。它在 `NPUIndexTritonKernel` 构造期间运行，负责把“地址已经按统一轴重写”这个事实提交到 kernel 的轴状态；在这条路径上，提交完成后 metadata、函数签名、grid 和设备源码才开始读取这组状态。
+
+把整条链路摊开后，位置关系如下：
+
+| 阶段 | 入口 | 产物 | 与本次问题的关系 |
+| --- | --- | --- | --- |
+| 1 | Scheduler | `FusedSchedulerNode` / ComboKernel node | `mean` 和 `cat` 已经融合；本文不重新判断是否应该融合 |
+| 2 | NPU 后端入口 | `NPUCombinedScheduling.codegen_node()` / `codegen_combo_kernel()` | 把融合节点交给 NPU scheduling |
+| 3 | node schedule 与初始 tiling | `generate_node_schedule()`、`select_tiling()`、`create_kernel_choices()`；Combo 走 `NPUComboKernel.create_triton_kernel()` | 生成读写顺序和初始 tiling，但 NPU 的最终 split/tiling 轴还未确定 |
+| 4 | **kernel 构造与轴规划** | `NPUIndexTritonKernel.__init__()` → `decide_codegen_dims_in_kernel()` → `_finalize_kernel_codegen_dims()` → `SplitTiling.select_split_tiling_axis()` → `select_golden_varlist()` → `_apply_guarded_expansions()` | **本次故障和 `!51001` 修复都在这里**：地址已切到 `x3`，但 split 轴可能仍停留在 `x5` |
+| 5 | 产物固定 | `create_inductor_meta()`、`NPUComboKernel.get_block_args()`、`SIMDDispatch._calculate_split_blocks()`、`codegen_body()` / `indexing()` | 把轴状态写入 metadata、签名、grid、循环和 mask；这里只消费，不再选轴 |
+| 6 | 运行前 | autotune / launcher | 参数名不一致在这里报错，但错位在第 4 步已经形成 |
+
+需要特别区分两个“tiling”入口：`NPUTritonScheduling.select_tiling()` 在 kernel 构造前运行，提供的是初始 tiling 字典；NPU 最终的 `split_axis` / `tiling_axis` 是在 `NPUIndexTritonKernel` 构造函数末尾的 `_finalize_kernel_codegen_dims()` 中选出的。`!51001` 修的是后者，而不是 scheduler 或初始 tiling。
+
+```mermaid
+flowchart TB
+    S["Scheduler：融合已完成"] --> A["NPUCombinedScheduling.codegen_node<br/>或 codegen_combo_kernel"]
+    A --> B["NPUTritonScheduling<br/>generate_node_schedule + select_tiling"]
+    B --> C["构造 NPUIndexTritonKernel"]
+    C --> D["decide_codegen_dims_in_kernel"]
+    D --> E["_finalize_kernel_codegen_dims"]
+    E --> F["SplitTiling.select_split_tiling_axis<br/>先选出 x5"]
+    F --> G["select_golden_varlist<br/>布局分析发现 x3"]
+    G --> H["_apply_guarded_expansions<br/>!51001：x5 → x3，清旧计划，登记 mask 映射"]
+    H --> I["metadata / 签名 / grid / body"]
+    I --> J["autotune / launcher"]
+
+    classDef issue fill:#fff4eb,stroke:#a76639,color:#522812
+    classDef fixed fill:#eaf8f0,stroke:#398269,color:#194239
+    classDef neutral fill:#eff6ff,stroke:#4672a9,color:#183153
+    class F,G issue
+    class H fixed
+    class A,B,C,D,E,I,J,S neutral
+```
+
+在上述用例中，旧基线会先由 `SplitTiling.select_split_tiling_axis()` 按 `x5` 完成分块，之后 `select_golden_varlist()` 才在布局分析中触发 `_apply_guarded_expansions()`。此时地址侧已经能写出 `x3` 和派生坐标，但 kernel 的 `split_axis` 仍指向 `x5`。`!51001` 没有改变这条触发路径，而是在 `_apply_guarded_expansions()` 里把旧 split 轴迁移到统一轴，使同一事务结束时轴状态也变成 `x3`。
+
+对应的执行栈和文件位置是：
+
+```text
+NPUIndexTritonKernel.__init__()                         triton.py:1026
+└─ decide_codegen_dims_in_kernel()                      triton.py:1248
+   ├─ _mark_store_index_keys()
+   ├─ _transform_schedule_indexing()
+   ├─ _remove_unused_dim_up_axes()
+   ├─ _record_store_unified_indexing()
+   └─ _finalize_kernel_codegen_dims()                   triton.py:1569
+      ├─ SplitTiling(self)                              split_tiling.py:43
+      ├─ select_split_tiling_axis()                     split_tiling.py:328
+      └─ 后续布局分析
+         └─ select_golden_varlist()                     triton.py:3939
+            └─ _apply_guarded_expansions()              triton.py:3845  ← !51001
+```
+
+在这条路径上，`_apply_guarded_expansions()` 完成后，`kernel.codegen_kernel()` 才会依次生成 metadata、签名、grid 和 body。也就是说，修复点不在最终报错的 launcher，而在 launcher 的上游、所有轴消费者共同依赖的状态提交点。
+
+这可以用一个“一个状态，四个读者”的结构解释。`split_axis` 不是只在某一处使用的局部变量，下面四个下游分别消费它：
+
+| 下游消费者 | 读取的轴状态 | 修复前会得到什么 |
+| --- | --- | --- |
+| `create_inductor_meta()` | `sorted_axis`、`split_axis` 槽位、`runtime_block_arg_names` | autotune 的 `axis_names` 已经是 `x3`，但签名侧仍可能按旧轴要参数 |
+| `NPUComboKernel.get_block_args()` | 每个成员的 `split_axis` 对象 | 函数签名仍拼出 `X5BLOCK_1` |
+| `SIMDDispatch.codegen_pid_range()` → `_calculate_split_blocks()` | `split_axis[0].length` | grid 仍按 `x5` 的 199 行划分，而不是 `x3` 的 127360 个元素 |
+| `codegen_body()` → `indexing()` | 坐标变换、活动轴和 `unified_axis_by_sub_axis` | 设备循环按 `x3` 覆盖全量元素，尾块却可能没有 `x3_mask` |
+
+因此只在其中一个下游改名字没有用：
+
+- 只补 launcher 参数，grid 和 program 起点仍按旧轴，可能重复处理全量输出。
+- 只改 `create_inductor_meta()`，metadata 会变，但签名、grid 和设备循环仍读旧 `split_axis`。
+- 只改 `indexing()` 的 mask，分块轴和 grid 仍是旧的，地址范围不会自动变正确。
+- 在 Scheduler 关闭融合可以绕开这个图，但会放弃已经合法的融合，也没有修复 codegen 的轴契约。
+
+`_apply_guarded_expansions()` 恰好是能看到旧 `split_axis`、新统一轴和派生坐标的最后共同位置，所以 `!51001` 在这里一次性完成四件事：迁移 split 轴、清除旧轴标记、重排 tiling 顺序、清空按旧轴建立的 grouped autotune 计划。完成后再由 `create_inductor_meta()`、Combo 分块和 `codegen_body()` 消费，四类产物才会使用同一套坐标。
+
+[构造和轴规划入口](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton.py#L1026-L1087)、[`_apply_guarded_expansions()`](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton.py#L3845-L3895)、[`create_inductor_meta()`](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton.py#L1966-L2027)、[`get_block_args()` / `_calculate_split_blocks()`](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton_combo_kernel.py#L463-L574)。
+
+`!51009` 与本文的边界也在这里：本文的 `!51001` 是在 `x5` 已经被选中后，于 `_apply_guarded_expansions()` 内把状态拉回一致；`!51009` 则把 `_unify_codegen_axes()` 提前到 `select_split_tiling_axis()` 之前，避免第一次就选错。前者是“已经错位后的原子修复”，后者是“不要产生这次错位”。
+
+## 3. 故障现象：缺少 `X5BLOCK_1` 只是最后一层
 
 在 Ascend 950 上，`master` `4f57da690b` 打开 ComboKernel 时复现了下面的错误。ComboKernel 会把多个设备计算放进一次启动。
 
@@ -162,7 +243,7 @@ flowchart TD
 
 </details>
 
-## 3. 旧代码的状态错位
+## 4. 旧代码的状态错位
 
 `NPUCombinedScheduling.codegen_combo_kernel()` 为 ComboKernel 成员把迭代组转成乘积。出错成员的输出据此选用长度 `127360 = 199 * 640` 的展平轴 `x3`。
 
@@ -196,7 +277,7 @@ flowchart TD
 
 这解释了一个容易误判的现象：autotune 的候选看起来已经按 `x3` 构建，launcher 却仍按 `x5` 要参数。不是某一处漏改，而是“分块轴由谁持有”在 metadata 和成员分派之间断开了。
 
-## 4. `!51001` 的三步修复
+## 5. `!51001` 的三步修复
 
 PR 基于 Ascend/pytorch `master` `2e2122114e`。分支 `fix/inductor-combo-unified-axis` 上，`d9e9b5fab2` 包含生产改动和 `mean + cat` 回归，`13472e4cec` 增加普通 kernel 回归。生产改动集中在 `torch_npu/_inductor/codegen/triton.py`。
 
@@ -253,7 +334,7 @@ tl.store(out_ptr3 + (x4 + 3200*x5), tmp28, x3_mask)
 | 展平时已有动态 grouped autotune 计划 | 清掉按旧轴建立的计划，该 kernel 用常规 autotune 根据新参数选块。 |
 | ComboKernel 成员或普通 kernel 共用 `NPUIndexTritonKernel`，且所选 split 轴在展平中被移除 | 两条路径都在 `_apply_guarded_expansions()` 命中时处理轴变换，`indexing()` 用登记的映射取 mask；仅共用 kernel 并不会自动触发。 |
 
-## 5. 普通 kernel 也会出现同类错位
+## 6. 普通 kernel 也会出现同类错位
 
 这不是 ComboKernel 独有的问题。普通 kernel 在切片、reshape 或加法中也可能把几种下标合成一个编号，导致分块参数仍引用旧下标。
 
@@ -289,7 +370,7 @@ RuntimeError: runtime block grid path could not resolve runtime block axis x6
 
 原始 `mean + cat` 图关闭自动 ComboKernel 后，保留了 `z0, y1, x2, r3` 四个下标。普通 kernel 仍按 `Z0BLOCK` 分行，所以这张图在修复前也能跑通。这进一步说明触发条件是“所选 split 轴在展平中被移除”，而不是 ComboKernel 本身。
 
-## 6. 回归测试：让“缺参”不再悄悄通过
+## 7. 回归测试：让“缺参”不再悄悄通过
 
 回归分两层：一层验证原始 `mean + cat` 图的融合和分块，另一层直接覆盖普通 pointwise/reduction 的展平路径。
 
@@ -356,7 +437,7 @@ RuntimeError: runtime block grid path could not resolve runtime block axis x6
 
 </details>
 
-## 7. 复现和验证
+## 8. 复现和验证
 
 验证日期为 2026-12-04，设备为 Ascend 950PR，PyTorch `2.13.0+cpu`，torch_npu `2.13.0.dev20261129`，Triton `3.6.0`，CANN `9.1.0`。以同一套 wheel 运行时分别加载基线与修复提交的 `torch_npu._inductor` Python 源码。
 
@@ -441,7 +522,7 @@ PYTHONPATH=test python test/_inductor/test_unified_axis_codegen.py
 
 在 PR 提交 `13472e4cec` 上用同一 Ascend 950PR 环境复跑上述两项回归，均通过。在后续移植到较新 `master` 的验证中，生产改动相同的提交 `5cad388aaa` 还通过了 47 项已有测试，包括 17 项 ComboKernel 代码生成及相邻设备用例、6 项 Combo 分块、2 项索引位宽、7 项动态 `cat` mask，以及 15 项连续规约布局测试。这里的 17 项是 47 项集合中的统计口径，与第一篇的 19 项文件通过数不是同一组统计。本地 `py_compile` 和 `git diff --check` 通过。
 
-## 8. 为什么修复落在设备代码生成，而不是融合判定
+## 9. 为什么修复落在设备代码生成，而不是融合判定
 
 2.10 上曾经通过调度器开关绕开这类融合。PR !50311 的 `e25b5880fe` 让 `fuse_nodes_once()` 的最后一次 `can_fuse()` 复查也带上 `is_reorder_round`；PR !50500 的 `026bb30dd1` 撤回这处传参，该次复查恢复使用默认的 `False`，因此可以避开这次融合。
 
@@ -451,7 +532,7 @@ PYTHONPATH=test python test/_inductor/test_unified_axis_codegen.py
 
 [2.10 PR !50500](https://gitcode.com/Ascend/pytorch/pull/50500)
 
-## 9. 同类问题排查清单
+## 10. 同类问题排查清单
 
 遇到“分块参数找不到”或“展平后结果异常”时，可以按下面的顺序检查：
 

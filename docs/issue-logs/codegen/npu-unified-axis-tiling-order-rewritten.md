@@ -26,7 +26,7 @@ published: false
 | 为什么不能只补参数 | 设备代码仍按旧轴计算 grid 和起点，`x3` 循环会覆盖该成员的 127360 个位置，尾块也没有正确的 mask。 |
 | `!51001` 的作用 | 展平后把 split 轴迁移到 `x3`，并同步 autotune、签名、grid 和 mask；这是对历史故障的直接修复。 |
 | `!51009` 的作用 | 把 `x3` 的识别和统一提前到首次 split/tiling 前，用真实访问 stride 和长度决定任务大小、grid、签名与调优候选；这是顺序重构，不是第二个缺参补丁。 |
-| 验证结果 | ComboKernel 路径直接检查输出、`X3BLOCK_1` 和 `x3_mask`；普通路径检查输出、`GridNpu` 和派生坐标；具体见第 7 节。 |
+| 验证结果 | ComboKernel 路径直接检查输出、`X3BLOCK_1` 和 `x3_mask`；普通路径检查输出、`GridNpu` 和派生坐标；具体见第 8 节。 |
 
 注：`X3BLOCK_1` 末尾的 `_1` 是 ComboKernel 成员编号；`x3` 覆盖的是 `b` 的 127360 个位置，以及 `joined` 中 `b` 段对应的同一批 127360 个逻辑结果，不是整个 `joined`（199 × 3200）。
 
@@ -78,7 +78,75 @@ print(b[1, 66].item(), joined[1, 1346].item())              # 5.5 5.5
 
 [调度器比较两种位置写法的代码](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L6895-L6975)
 
-## 2. 关键矛盾：先分工，还是先统一坐标
+## 2. 这段代码在 codegen 的什么位置
+
+一句话定位：故障发生在 **NPU kernel 对象的轴规划层**，不是 Scheduler 的融合判定，也不是最后拼接 Triton 字符串的发射阶段。它位于“调度器已经交付融合节点”之后、“metadata、函数签名、grid 和设备源码被固定”之前。
+
+从这个位置往上看，Scheduler 已经完成 `reorder` 融合，`mean` 和 `cat` 是同一个 node group；往下看，后端还没有生成最终的 metadata 和 wrapper。中间这段由 `NPUIndexTritonKernel` 把 node schedule 转成一组迭代轴，并决定哪根轴负责 program 之间的 split、哪些轴负责 program 内部的 tiling。`!51009` 改的不是地址表达式本身，而是这组轴的**确定顺序**。
+
+| 阶段 | 入口 | 产物 | 本例中的含义 |
+| --- | --- | --- | --- |
+| 1 | Scheduler | `FusedSchedulerNode` / ComboKernel node | `mean_y` 和 `cat` 已经融合；本文不改变这一步 |
+| 2 | NPU 后端入口 | `NPUCombinedScheduling.codegen_node()` / `codegen_combo_kernel()` | 把融合节点交给 NPU scheduling |
+| 3 | node schedule 与初始 tiling | `generate_node_schedule()`、`select_tiling()`、`create_kernel_choices()`；Combo 走 `NPUComboKernel.create_triton_kernel()` | 生成读写顺序和初始 tiling；最终的 split/tiling 轴此时还没有决定 |
+| 4 | **轴规划** | `NPUIndexTritonKernel.__init__()` → `decide_codegen_dims_in_kernel()` → `_finalize_kernel_codegen_dims()` → `SplitTiling.select_split_tiling_axis()` | **问题与 `!51009` 修复都在这里**：决定 `x5` 还是 `x3` 负责分工 |
+| 5 | 产物固定 | `create_inductor_meta()`、`get_block_args()`、`_calculate_split_blocks()`、`codegen_body()` / `indexing()` | 把第 4 步的轴状态写成 metadata、签名、grid、循环和 mask；这里只消费，不再选轴 |
+| 6 | 运行前 | autotune / launcher | 参数名对不上时在这里报错，但根因在第 4 步 |
+
+这里的“`select_tiling()`”是 kernel 构造前的通用初始 tiling，不等于 NPU 最终的轴选择；真正的 split/tiling 决策在 `NPUIndexTritonKernel` 构造函数的末尾。
+
+```mermaid
+flowchart TB
+    S["Scheduler：融合已完成"] --> A["NPUCombinedScheduling.codegen_node<br/>或 codegen_combo_kernel"]
+    A --> B["NPUTritonScheduling<br/>generate_node_schedule + select_tiling"]
+    B --> C["构造 NPUIndexTritonKernel"]
+    C --> D["decide_codegen_dims_in_kernel"]
+    D --> E["_finalize_kernel_codegen_dims<br/>NPU 最终轴规划入口"]
+    E --> F["!51009：_unify_codegen_axes<br/>先识别 x3 并重写索引"]
+    F --> G["select_split_tiling_axis<br/>第一次选轴就使用 x3"]
+    G --> H["create_inductor_meta / get_block_args<br/>_calculate_split_blocks / codegen_body"]
+    H --> I["autotune / launcher"]
+    E -.旧流程.-> J["先按 x5 选 split/tiling"]
+    J -.之后布局分析.-> K["才发现 x3<br/>但选轴已经完成"]
+
+    classDef fixed fill:#eaf8f0,stroke:#398269,color:#194239
+    classDef old fill:#fff4eb,stroke:#a76639,color:#522812
+    classDef neutral fill:#eff6ff,stroke:#4672a9,color:#183153
+    class F,G fixed
+    class J,K old
+    class A,B,C,D,E,H,I,S neutral
+```
+
+对应的执行栈是：
+
+```text
+NPUIndexTritonKernel.__init__()                         triton.py:1026
+└─ decide_codegen_dims_in_kernel()                      triton.py:1249
+   ├─ _mark_store_index_keys()
+   ├─ _transform_schedule_indexing()
+   ├─ ...
+   └─ _finalize_kernel_codegen_dims()                   triton.py:1570
+      ├─ SplitTiling(self)                              split_tiling.py:44
+      ├─ _unify_codegen_axes(split_tiling.indexing)     triton.py:3607  ← !51009
+      └─ select_split_tiling_axis(planning_indexing)    split_tiling.py:325
+```
+
+`select_split_axis()` 会读取 `sorted_axis` 的长度、当前索引的 stride 和低维信息，然后把结果写进 `kernel.split_axis`。一旦它按 `x5` 的 199 行完成选择，后续的 metadata、签名、grid 和设备循环都会把 `x5` 当作既成事实。`!51009` 把 `_unify_codegen_axes()` 放在这次选择之前，使 `select_split_axis()` 第一次看到的就是 `x3` 和真实地址，而不是“先选 `x5`、再在布局分析中改 `x3`”。
+
+这不是可以只在末尾补一个参数的问题：`split_axis` 是 kernel 的轴契约，后面至少有四个独立消费者。
+
+| 下游消费者 | 读取的轴状态 | 如果轴状态错位 |
+| --- | --- | --- |
+| `create_inductor_meta()` | `sorted_axis` 的活动轴名和 `split_axis` 槽位 | autotune 生成 `X3BLOCK_1`，但运行时仍可能要求旧轴参数 |
+| `NPUComboKernel.get_block_args()` | 每个成员的 `split_axis` 对象 | launcher 签名仍拼出 `X5BLOCK_1` |
+| `SIMDDispatch._calculate_split_blocks()` | `split_axis[0].length` | grid 按 199 行而不是 127360 个元素划分 |
+| `codegen_body()` / `indexing()` | 坐标变换、活动轴和 mask 映射 | 设备循环使用 `x3`，但 program 起点或尾块 mask 仍按旧轴生成 |
+
+所以修复位置不能放在 `create_inductor_meta()`（它只序列化现状），也不能放在 launcher（那时签名和 grid 已经生成）。`!51009` 在 `select_split_tiling_axis()` 之前提交统一坐标，等于在任何下游产物生成之前把“哪根轴负责分工”的唯一事实源改正。
+
+[轴规划入口](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/torch_npu/_inductor/codegen/triton.py#L1026-L1087)、[`_finalize_kernel_codegen_dims()`](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/torch_npu/_inductor/codegen/triton.py#L1570-L1597)、[`_unify_codegen_axes()`](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/torch_npu/_inductor/codegen/triton.py#L3607-L3638)、[`select_split_tiling_axis()`](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/torch_npu/_inductor/codegen/split_tiling.py#L325-L333) 可以直接对照提交 `a2a7f93b5b` 阅读。
+
+## 3. 关键矛盾：先分工，还是先统一坐标
 
 旧流程和新流程的差别不在某一行参数，而在两个阶段的先后顺序。
 
@@ -105,7 +173,7 @@ launcher() missing 1 required positional argument: 'X5BLOCK_1'
 
 `!51001` 解决的是展平已经发生之后的错位：把已选分块轴迁到 `x3`，清掉旧轴的分块标记，并让派生坐标使用 `x3_mask`。`!51009` 继续向前一步：既然最终地址一定会用 `x3` 表示，就不要先用 `x5` 做一次分块再回来修，而是第一次分块就用 `x3`。前者回答“已经错位时怎么修”，后者回答“怎样让错位不发生”。
 
-## 3. `!51009` 的执行流程
+## 4. `!51009` 的执行流程
 
 下图从编译器检查读写位置开始。它确认 `x3` 能表示 `b` 的所有结果位置后，先记下如何从 `x3` 还原输入下标和拼接位置，再用这些实际地址决定每份任务负责多少个平均值。每个任务内部还会分批计算；代码中的 `split` 和 `tiling` 分别负责这两层分工。对于运行时才确定大小的程序，满足条件时还会为不同 shape 准备 `grouped autotune` 方案。
 
@@ -150,7 +218,7 @@ flowchart TD
 
 `r2` 仍用于遍历规约维，所以 `r2_mask` 保留；`x4` 和 `x5` 都由 `x3` 派生，边界只检查一次 `x3_mask`。
 
-## 4. 为什么 stride 必须在选块前知道
+## 5. 为什么 stride 必须在选块前知道
 
 统一轴不一定在输入和输出上都连续。分块器如果只看旧轴，容易把跨行跳读取成连续访问，进而选错向量宽度或省掉尾块循环。
 
@@ -169,7 +237,7 @@ flowchart TD
 - 设备循环的起点、长度和剩余元素处理；
 - mask 由哪根轴生成。
 
-## 5. 代码改动：把坐标关系交给后续阶段
+## 6. 代码改动：把坐标关系交给后续阶段
 
 下表按提交 `a2a7f93b5b` 说明主要改动。行号对应
 [triton.py](https://gitcode.com/Ascend/pytorch/blob/a2a7f93b5b48f3a7119ed0997d18a53eb0519f8e/torch_npu/_inductor/codegen/triton.py)
@@ -185,7 +253,7 @@ flowchart TD
 | `split_tiling.py:237–246, 295–307, 991–1014` | 统一轴即使存在跨行跳跃也进入向量 tiling，并保留处理剩余元素的循环；只有纯统一轴项可以按 stride 1 处理。 | 统一轴给派生下标提供向量 lane；有跨行跳跃时，启发式必须按真实的非连续访存判定。 |
 | `triton.py:2683–2691, 3682–3687, 4976–4983` | 布局选择从 tiling 轴取维序，Triton 代码把变换表达式写成派生坐标赋值，`indexing()` 用这些表达式的自由符号找 mask 所属轴。 | `cat` 的写入仍按 `x4 + 3200*x5` 定址，`x4` 和 `x5` 都依赖 `x3`，所以只需要一份 `x3_mask`；归约输入继续叠加 `r2_mask`。 |
 
-## 6. 与 PyTorch 2.13 CUDA 的对照
+## 7. 与 PyTorch 2.13 CUDA 的对照
 
 对照使用上游 v2.13.0（`cf30153c4c1`）的 `sm_89` FakeTensor 源码检查。这里的 FakeTensor 检查只做编译期生成代码分析，不执行 GPU kernel；`sm_89` 是 CUDA 架构目标。两边最终都要让分块使用融合组选定的输出坐标，但决策入口不同。
 
@@ -218,7 +286,7 @@ tl.store(out_ptr2 + (x4 + 3200*x5), tmp8, xmask)
 
 [CUDA Grid1D](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/runtime/triton_heuristics.py#L5269-L5272)
 
-## 7. 影响范围与验证
+## 8. 影响范围与验证
 
 | 路径 | 影响 |
 | --- | --- |
@@ -253,7 +321,7 @@ PYTHONPATH=test python test/_inductor/test_combo_kernel_codegen.py \
 PYTHONPATH=test python test/_inductor/test_unified_axis_codegen.py
 ```
 
-## 8. 两篇文档的边界与排查清单
+## 9. 两篇文档的边界与排查清单
 
 遇到类似问题时，可以按下面的顺序判断是不是同一类缺陷：
 
