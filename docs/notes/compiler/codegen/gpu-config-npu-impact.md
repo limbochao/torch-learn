@@ -4,7 +4,8 @@ title: GPU 配置在 Ascend NPU 中的影响
 
 # GPU 配置在 Ascend NPU 中的影响
 
-2026-12-07 已按 Ascend/pytorch upstream master 重新核查其中 21 项 FakeTensor/图配置，
+2026-12-07 已按 **Ascend/pytorch upstream master + PyTorch 2.13.0**
+重新核查其中 21 项 FakeTensor/图配置；新表仅覆盖这组版本，其他版本不在范围内。
 见[最新 CSV](npu-compiler-config-upstream-master.csv)及[核查说明](npu-compiler-config-upstream-master.md)。
 这 21 项以新表为准。下文及原 CSV/Excel 是 2026-11-24 的历史快照；
 其中“npugraphs mutation 检查接口不匹配”是误读同名函数产生的旧结论，新说明已更正。

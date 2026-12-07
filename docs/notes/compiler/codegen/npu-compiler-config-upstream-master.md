@@ -1,8 +1,8 @@
 ---
-title: NPU 编译配置 upstream master 核查
+title: NPU 编译配置 upstream master 核查（PyTorch 2.13.0）
 ---
 
-本次核查附件中的 21 项配置，结果见
+本次仅核查 **torch_npu upstream master + PyTorch 2.13.0** 下附件中的 21 项配置，结果见
 [汇总 CSV](npu-compiler-config-upstream-master.csv)。每项都列出功能与建议启用场景、NPU 生效入口、
 作用阶段、融合与 kernel DSL 影响，以及 host、device 执行和 device 内存影响，并附固定提交源码链接。
 
@@ -13,10 +13,12 @@ title: NPU 编译配置 upstream master 核查
 
 核查日期为 2026-12-07。已从 `https://gitcode.com/Ascend/pytorch.git` 拉取并复核 `upstream/master`，
 固定在 `8a495be984b20ce6f25242f1b6bdbea7e3daf363`，提交时间为 2026-12-07 17:28:20 +08:00。
-其 [requirements.txt][npu-requirements] 指定 `torch==2.16.0.dev20261102+cpu`。
-从[该版本 wheel][torch-wheel] 的 `torch/version.py` 读取到
-`git_version=45a70b7c0d318efced057e4c1adb33b936c52523`，共用逻辑按此提交核查。
-master 同时支持多个 PyTorch 版本，CSV 不代表所有兼容版本都具有完全相同的默认值和行为。
+PyTorch 共用逻辑固定使用 `v2.13.0` 标签对应提交
+`cf30153c4c131c8164ee7798e5022d810682e2cb`，见[源码基线][pt-source]。
+配置默认值、消费者、源码引用及 torch_npu 兼容分支均按 **PyTorch 2.13.0** 核查，
+不根据 master 的 requirements 切换分析版本；其他 PyTorch 版本不在本表范围内。
+版本兼容层按 `torch.__version__` 的主次版本选择实现，见[版本解析][npu-version]；
+图树在 2.13.0 下使用[本地 WrappedFunction 子类][npu-wrapped-function]补充所需字段。
 
 本次完成源码定义、导入来源、NPU 注册与消费者调用链核查，以及 CSV 内容和格式检查。
 没有运行 NPU，也没有做端到端或 kernel 性能实测。默认分析 `backend='inductor'` 的 NPU Triton 后端、
@@ -29,7 +31,7 @@ CSV 使用 UTF-8 BOM、标准引号和单元格内换行，可用 Excel 或 `csv
 表中“功能影响”包含图捕获准入、输入副作用处理、异常、同步和诊断，不等于模型数学结果改变。
 “默认是否开启”沿用输入表口径：布尔按值，`None`、空表和禁用阈值 `0` 为否，有效阈值为是。
 因此 `capture_sizes=None` 表示未限制尺寸，阈值 `8` 表示告警规则有效；都不表示父图后端已启用。
-本次 PyTorch 开源默认 `graph_partition=True`，但 `triton.cudagraphs=False`；
+PyTorch 2.13.0 开源默认 `graph_partition=True`，但 `triton.cudagraphs=False`；
 `reduce-overhead` 和 `max-autotune` 可开启父开关。[默认定义][pt-config]、[mode 配置][pt-modes]。
 
 几个术语按以下口径区分：
@@ -58,6 +60,8 @@ CSV 使用 UTF-8 BOM、标准引号和单元格内换行，可用 Excel 或 `csv
    例如动态 Python float 参与 `x * scale` 时，开关可能使 `scale` 改为常量特化；
    CPU 标量 tensor 参与 NPU 计算时，也可能增加搬移并改变后续融合机会。
    因此这类场景必须计入 DSL 和 device 执行影响，不能一律写“仅 host”。
+   NPU [FA v3 pass][npu-fav3] 也直接读取该开关：命中捕获限制时将 FX target 改为
+   `cudagraph_unsafe` 代理，随后由 Scheduler 排除捕获；[代理仍调用原算子][npu-fav3-proxy]。
 3. `fake_tensor_disable_inference_mode=True` 遇到 `tensor.is_inference()` 时会
    [graph break][pt-inference]，`fullgraph=True` 时失败。
    比如 `sin → is_inference 查询 → cos`，查询造成的图边界可能阻止前后计算融合；
@@ -76,6 +80,9 @@ CSV 使用 UTF-8 BOM、标准引号和单元格内换行，可用 Excel 或 `csv
 6. `triton.cudagraph_trees=False` 对显式 `npugraphs` 不会切换为旧实现，
    但 [共用 mutation 检查][pt-runtime-mutation] 仍读取它并收紧准入。
    `cudagraph_or_error` 也只作用于经过共用 skip 函数的路径，不能覆盖 NPU 所有回退分支。
+   例如 2.13.0 的 [CompiledFxGraph 失败分支][pt-skip] 在纯 NPU 情况下只增加计数并关闭捕获。
+7. `cudagraph_min_partition_size` 在 2.13.0 的 [graph_partition][pt-min-partition] 中直接计数，
+   排除 `NopKernelSchedulerNode`，每个已融合调度节点按 1 计数；阈值不是原始 FX 算子数量。
 
 “性能影响”不表示加速方向或差异大小；有融合/DSL 变化的项均记录 device 执行影响。
 图包装类选项还可能改变 [稳定输入复制][npu-copy]，所以即使算术 DSL 不变也不应排除 device 侧成本。
@@ -84,21 +91,48 @@ CSV 使用 UTF-8 BOM、标准引号和单元格内换行，可用 Excel 或 `csv
 
 CSV 中的源码链接包含提交、文件与行号，可脱离本地 checkout 复核。
 本地已检查 21 个名称无重复、顺序与原输入一致、24 列无空值、前六列未改动，
-并重新解析确认单元格换行和源码链接完整。
+21 项默认表达式已与 PyTorch 2.13.0 定义逐项比对，并重新解析确认单元格换行和源码链接完整。
 
-[npu-requirements]: https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/requirements.txt#L4
-[torch-wheel]: https://download-r2.pytorch.org/whl/nightly/cpu/torch-2.16.0.dev20261102%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
-[pt-config]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/config.py#L664
-[pt-modes]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/__init__.py#L383
-[npu-import]: https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/utils/_graph_tree.py#L17
-[pt-mutation]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_dynamo/backends/cudagraphs.py#L108
-[pt-float]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_dynamo/variables/builder.py#L3943
-[pt-move]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/fx_passes/post_grad.py#L3270
-[npu-gpu-types]: https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/utils.py#L16
-[pt-inference]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_dynamo/variables/tensor.py#L1405
-[pt-fusion]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/scheduler.py#L6038
-[pt-inplace]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/scheduler.py#L3129
-[npu-inplace]: https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/codegen/scheduling.py#L192
-[pt-policy]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/output_code.py#L935
-[pt-runtime-mutation]: https://github.com/pytorch/pytorch/blob/45a70b7c0d318efced057e4c1adb33b936c52523/torch/_inductor/cudagraph_utils.py#L309
-[npu-copy]: https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/npu/_graph_tree.py#L1222
+[pt-config]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/config.py#L569
+[pt-modes]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/__init__.py#L353
+[npu-import]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/utils/_graph_tree.py#L17
+[pt-mutation]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_dynamo/backends/cudagraphs.py#L108
+[pt-float]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_dynamo/variables/builder.py#L3298
+[pt-move]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/fx_passes/post_grad.py#L2218
+[npu-gpu-types]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/utils.py#L16
+[pt-inference]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_dynamo/variables/tensor.py#L1132
+[pt-fusion]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/scheduler.py#L4139
+[pt-inplace]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/scheduler.py#L1466
+[npu-inplace]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/codegen/scheduling.py#L192
+[pt-policy]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/output_code.py#L850
+[pt-runtime-mutation]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/cudagraph_utils.py#L284
+[npu-copy]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/npu/_graph_tree.py#L1222
+
+[pt-source]:
+  https://github.com/pytorch/pytorch/tree/cf30153c4c131c8164ee7798e5022d810682e2cb
+[npu-version]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_compat/version.py#L6
+[npu-wrapped-function]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_compat/graph_tree.py#L140
+[npu-fav3]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/fx_passes/fav3_partition_pass.py#L46
+[npu-fav3-proxy]:
+  https://gitcode.com/Ascend/pytorch/blob/8a495be984b20ce6f25242f1b6bdbea7e3daf363/torch_npu/_inductor/fx_passes/_proxy_ops.py#L36
+[pt-skip]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/output_code.py#L600
+[pt-min-partition]:
+  https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/scheduler.py#L9113
