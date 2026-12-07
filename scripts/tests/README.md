@@ -31,3 +31,21 @@
   该参数则只采集普通 dynamic 并使用 Legacy 路径。
 - `run_model_profile_rounds.sh`: 重复执行完整模型测试命令，从命令和日志定位 compile、profile 目录，
   汇总 kernel 耗时并保存每轮产物。测试命令在脚本内配置，用法：`bash run_model_profile_rounds.sh [rounds]`。
+
+## 统一轴性能对比
+
+在目标机加载 CANN、torch 和 torch-npu 环境后，从 `torch-learn` 仓库根目录运行。
+脚本用当前环境中的 torch-npu，默认用逻辑 `npu:0` 测 `mean + cat` 前向与 DenseNet `repro_model_y4.py` 前向加反向。
+对比 PR 版本时，在各自装好对应 torch-npu 的环境里执行同一条命令。
+
+```bash
+python scripts/tests/npu_unified_axis_perf.py
+python scripts/tests/npu_unified_axis_perf.py --case mean-cat --device 1 --steps 10 --captures 1
+```
+
+`--device` 使用进程内逻辑编号。设置 `ASCEND_RT_VISIBLE_DEVICES` 后，可以用 `--device 0` 选择第一张可见卡。
+`--case densenet` 单独测 DenseNet。默认 `mean-cat` 采 3 段，每段 30 次，DenseNet 采 1 段 12 次。
+
+`device_mean_us` 是每步 `kernel_details.csv` 的 `Duration(us)` 之和的平均值，`kernels_per_step` 是每步 kernel 数。
+`profile_dir` 指向本次独立的采集目录，默认建在系统临时目录，可用 `--out` 指定父目录。
+[性能脚本](npu_unified_axis_perf.py)

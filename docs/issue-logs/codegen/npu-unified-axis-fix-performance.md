@@ -14,6 +14,7 @@ published: false
 
 表中的时间先对 profiler 每个完整 step 的 `kernel_details.csv` **`Duration(us)` 逐 kernel 求和**，再对各 step 取平均。
 采样在编译、autotune 和预热结束后开始，求和只计入 kernel 的设备执行时间。
+[一键测试脚本用法](../../../scripts/tests/README.md#统一轴性能对比)
 
 ## 代码版本和实验条件
 
