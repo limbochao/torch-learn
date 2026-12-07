@@ -26,8 +26,10 @@ import torch
 def eager_forward(x, y, pad):
     aten = torch.ops.aten
     a = aten.reshape.default(aten.mean.dim(x, [2]), [199, 640])
-    b = aten.reshape.default(aten.mean.dim(y, [2]), [199, 640])
-    return a, b, aten.cat.default([pad, a, b, pad, pad], 1)
+    mean_y = aten.mean.dim(y, [2])
+    b = aten.reshape.default(mean_y, [199, 640])
+    joined = aten.cat.default([pad, a, b, pad, pad], 1)
+    return a, b, joined
 
 
 generator = torch.Generator().manual_seed(0)
@@ -48,9 +50,37 @@ print(b[1, 66].item(), joined[1, 1346].item())  # 5.5 5.5
 | `y` | `(199, 10, 10, 64)` | `(6400, 640, 64, 1)` |
 | `pad` | `(199, 640)` | `(640, 1)` |
 
-`a` 和 `b` 的形状都是 `(199, 640)`，`joined` 的形状是 `(199, 3200)`。目标 kernel `triton_poi_fused_0`
-的成员 1 计算 `b` 并写入 `joined[:, 1280:1920]`。wrapper 将 `buf2` 传给 `out_ptr2`，将 `buf8` 的一个
-视图传给 `out_ptr3`。这个视图从第 1280 列开始，行 stride 为 3200。其它 `cat` 切片由后续 kernel 写入。
+`a` 和 `b` 的形状都是 `(199, 640)`，`joined` 的形状是 `(199, 3200)`。
+
+### `op2` 与 `op5` 共用均值 buffer `buf2`
+
+`op2` 将 `mean_y` 的结果写到 `buf2`，`op5` 把同一块 `buf2` 当作 reshape 后的 `b` 来读，再写入 `cat` 的第三段。
+原用例在 `3835da23f1` 上生成的 `ir_pre_fusion.txt` 第 103、201 行记录了这两条内存依赖。
+同一文件的第 131 行是 `ops.store('buf2', ...)`，第 225、227 行是 `ops.load('buf2', ...)` 和 `ops.store('buf5', ...)`。
+
+```text
+op2.writes = [MemoryDep('buf2', 640*d0 + 64*d1 + d2, {d0: 199, d1: 10, d2: 64})]
+op5.unmet_dependencies = [MemoryDep('buf2', 640*d0 + d1, {d0: 199, d1: 640})]
+```
+
+两处的 `d0` 都是批号。写侧的 `d1`、`d2` 分别是组号和列号，读侧的 `d1` 是合并后的列号
+`64 × 组号 + 列号`。例如，写侧的 `buf2[1, 1, 2]` 和读侧的 `b[1, 66]` 都是相对
+`buf2` 起点偏移 706 个元素的位置。
+
+### 融合后的均值输出与拼接切片
+
+原用例生成的 `output_code.py` 第 324–326 行分别分配 `buf2` 和 `buf8`，并让 `buf5` 复用 `buf8` 的存储。
+
+```python
+            buf2 = empty_strided_npu((199, 10, 64), (640, 64, 1), torch.float16)
+            buf8 = empty_strided_npu((199, 3200), (3200, 1), torch.float16)
+            buf5 = reinterpret_tensor(buf8, (199, 640), (3200, 1), 1280)  # alias
+```
+
+第 330 行调用 `triton_poi_fused_0.run(...)` 时，把 `buf2` 传给 `out_ptr2`，把 `buf5` 传给 `out_ptr3`。
+成员 1 直接用计算出的 `tmp28` 完成第 148、149 行的两次 store。`out_ptr2` 写的是均值输出
+`b`，`out_ptr3` 写的是 `joined[:, 1280:1920]`。融合前 `op5` 对 `buf2` 的 load 在这里变成了对
+`tmp28` 的直接复用。
 
 示例中，`y[1, 1, :, 2]` 的平均值 `5.5` 对应 `x3 = 1 × 640 + (1 × 64 + 2) = 706`。
 生成代码用 `x3 // 64` 和 `x3 % 64` 还原输入的组号和列号，读取 `in_ptr1 + 7042 + 64*r2`。
@@ -59,28 +89,18 @@ print(b[1, 66].item(), joined[1, 1346].item())  # 5.5 5.5
 [独立复现脚本](../../../scripts/repro/npu_unified_axis_mean_cat.py)
 
 <details>
-<summary>编译器如何识别两处访问指向同一个数</summary>
-
-在 Inductor 的中间表示中，`mean_y` 对应 `buf2`，形状为 `[199, 10, 64]`。求平均与拼接分别用下面两种写法访问它。
-
-| IR 节点 | 对 `buf2` 的访问 | 物理偏移 |
-| --- | --- | --- |
-| `op2`，归约结果 | 写 `[199, 10, 64]` | `640*i + 64*g + k` |
-| `op5`，`cat` 的其中一段 | 读 `[199, 640]` | `640*i + p` |
-
-`op2` 是 mean 结果写入，`op5` 是 `cat` 中 `b` 段的拷贝。
-
-其中 `i` 是批号，`g` 是小表编号，`k` 是列号，`p` 是 `b` 段内的列号。`5.5` 对应 `i=1, g=1, k=2`，合成列号是 `p=66`，两边都访问距离 `buf2` 开头 706 个元素的位置。
+<summary>调度器如何确认对 buf2 的两处访问可以融合</summary>
 
 常规融合轮直接匹配依赖时，`op1_op2` 和 `op5` 的表达式与变量范围不同，日志记录 `no shared data`。`reorder` 轮把 `is_reorder_round=True` 传到最终的 `can_fuse()` 复查，允许重新计算共享访存得分。
 
-`_try_reorder_loops_for_candidates()` 先找共同 buffer，按 stride 排序并合并连续维，再筛出等价访问的候选：
+`_try_reorder_loops_for_candidates()` 先找共同 buffer，再按 stride 排序并合并连续维。
 
-1. 写侧 `64 = 1 × 64`，把 `g` 和 `k` 合成 `p = 64*g + k`，范围为 `[0, 640)`。
+1. 写侧的组 stride 是 `64 = 1 × 64`，把组号 `g` 和列号 `k` 合成段内列号 `p = 64*g + k`，范围为 `[0, 640)`。
 2. 读侧和合并后的写侧都有行 stride `640 = 1 × 640`，再把行和列合并成长度 `127360` 的一维。
 3. 两边最终都得到 `MemoryDep('buf2', c0, {c0: 127360})`，这里 `c0` 是 normalize 后的统一索引变量。等价访问计入 `127360 × 2 = 254720` 字节的共享数据（FP16 每元素 2 字节）。
 
-融合后，同一个 program 计算均值，并把同一个值写进均值输出和 `cat` 的对应切片。NPU 的 ComboKernel 开关两侧都记录了 `fusing op1_op2 with op5`。
+`ir_post_fusion.txt` 第 174、207 行可以分别看到 `op2` 的写依赖和 `op5` 的读依赖归一到了这个索引。
+NPU 的 ComboKernel 开关两侧都记录了 `fusing op1_op2 with op5`。
 
 [调度器重新比较读写位置](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/_inductor/scheduler.py#L6895-L6975)
 
@@ -94,15 +114,44 @@ print(b[1, 66].item(), joined[1, 1346].item())  # 5.5 5.5
 
 </details>
 
-## 2. 先选分块轴的时机
+## 2. 不同索引在什么条件下导致 block 不一致
 
-调度器先融合计算 `b` 的求平均操作和把 `b` 写进 `joined` 的那段拷贝，再把这组计算交给 NPU 后端。
-构造 kernel 时，`select_tiling()` 提供初始的维度和长度。随后，NPU 后端先用
-`SplitTiling.select_split_tiling_axis()` 沿 `x5` 按行分工，后续的布局分析
-`select_golden_varlist()` 才识别出能给所有结果编号的 `x3`。
+`buf2` 的读写依赖让 mean 和 `cat` 的这一段可以融合。融合后，`SplitTiling.find_lowest_dimension()`
+收集同一 kernel 成员的外部 load 和 store 地址表达式，跳过对成员内生产的 `buf2` 的 load。
+因此参与本例判断的是 `y` 的 load 以及均值、拼接等 store。普通逐元素用例里，两块不同的输入 `a`、`b`
+也能触发统一轴改写。 [索引收集](https://gitcode.com/Ascend/pytorch/blob/78f17607ac68358193d4d644ee1800e6a6011f27/torch_npu/_inductor/codegen/split_tiling.py#L1019-L1056) · [普通 kernel 用例](#6-普通-kernel-也会出现同类错位)
 
-`_apply_guarded_expansions()` 在这时登记从 `x3` 算出行列的方式。!51001 在同一个函数里把已选的
-分块轴迁到 `x3`，要使用这组轴的函数签名、启动分工和设备代码随后都能读到更新的状态。
+### 从展开检测到 split 轴错位
+
+1. **同前缀的轴出现不同的展开尺寸。** `_parse_expansion_from_index()` 在每条地址表达式中按轴名前缀分组，
+   同组至少需要两根轴。本例按静态 stride 从小到大排列各轴，再取轴长度。`_detect_different_expansions()`
+   比较同一前缀下的长度元组，只有 `len(numels_set) > 1` 才继续。例如，`64*x1 + x0` 和
+   `64*x1 + x0 + 64` 只差常量偏移，得到同一个长度元组，单凭这两条表达式会跳过改写。
+   [展开解析与检测](https://gitcode.com/Ascend/pytorch/blob/78f17607ac68358193d4d644ee1800e6a6011f27/torch_npu/_inductor/codegen/triton.py#L3388-L3548)
+2. **Store 中找到唯一的展平轴。** `_build_guarded_expansions()` 取第一组展开的轴长乘积，在 Store
+   地址中筛选同前缀、长度匹配且位于待移除子轴集合之外的轴。每条 Store 恰好找到一个候选时才记录该轴。
+   汇总后只有一个候选轴的展开组才进入 `_apply_guarded_expansions()`。
+   [Store 轴匹配](https://gitcode.com/Ascend/pytorch/blob/78f17607ac68358193d4d644ee1800e6a6011f27/torch_npu/_inductor/codegen/triton.py#L3550-L3594) · [改写前的检查](https://gitcode.com/Ascend/pytorch/blob/78f17607ac68358193d4d644ee1800e6a6011f27/torch_npu/_inductor/codegen/triton.py#L3712-L3743)
+3. **改写移除了先前选中的 split 轴。** 本例中 `SplitTiling.select_split_tiling_axis()` 先选了 `x5`。
+   后续统一轴改写从活动轴移除了 `x5`，修复前的 `self.split_axis` 仍保存该对象。codegen 从旧对象取名字，
+   autotune 用同一个序号去新的 `axis_names` 中取名字，最终得到 `X5BLOCK_1` 和 `X3BLOCK_1`。
+   [修复前的轴改写](https://gitcode.com/Ascend/pytorch/blob/78f17607ac68358193d4d644ee1800e6a6011f27/torch_npu/_inductor/codegen/triton.py#L3839-L3869) · [参数如何错位](#4-旧代码的状态错位)
+
+### 本例的两种展开和 Store 展平轴
+
+下表使用成员 1 的 DSL 符号。偏移以各自的指针起点为基准。
+
+| 访存 | 地址偏移 | `x` 轴从内到外的长度 |
+| --- | --- | --- |
+| 读 `y`（`in_ptr1`） | `x0 + 64*r2 + 640*x1` | `(64, 1990)`。`x1` 合并了 `199 × 10` 个批次和组，`r2` 是单独的归约轴。 |
+| 写均值 `b`（`buf2`、`out_ptr2`） | `x3` | 单轴 `x3`，长度 `127360`，是 Store 侧匹配到的展平轴。 |
+| 写 `cat` 的 `b` 段（`buf5`、`out_ptr3`） | `x4 + 3200*x5` | `(640, 199)`。`x4` 是段内列，`x5` 是行。`3200` 是 `joined` 的行 stride，`1280` 已包含在视图的起点。 |
+
+两种展开都覆盖 `127360` 个输出位置。写 `buf2` 的 Store 已经用 `x3` 编号，所以 codegen 可以从同一个
+`x3` 还原两套坐标。下方 DSL 的 `# Transform for index_0` 用 `// 64` 和 `% 64` 恢复 `y` 的读坐标，
+`# Transform for index_3` 用 `// 640` 和 `% 640` 恢复 `cat` 写回的行和列。
+
+!51001 在 `_apply_guarded_expansions()` 登记坐标转换时，同时把已选的分块轴迁到 `x3`。
 
 [先选分块轴的入口](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton.py#L1569-L1590)
 · [布局分析](https://gitcode.com/Ascend/pytorch/blob/13472e4cec8bd69652becc4ffecc22c2eb4005f9/torch_npu/_inductor/codegen/triton.py#L3939-L3955)
@@ -248,6 +297,8 @@ flowchart TD
 `create_inductor_meta()` 从 `self.split_axis` 取 `sorted_order`，得到序号 `split_axis=[0]`，又从当前
 `sorted_axis` 取轴名，得到 `axis_names=['x3', 'r2']`。自动调优用序号 0 在后者中查到 `x3`，为成员 1
 生成 `X3BLOCK_1`。`get_block_args()` 直接读取 `self.split_axis` 里的轴对象，因此签名仍要求 `X5BLOCK_1`。
+修复前 `output_code.py` 第 70 行同时记录了这两份状态。`combo_subkernel_meta[1]` 的轴名第 0 项是 `x3`，
+`combo_grid_meta['subkernel_grids'][1]` 则是 `[(199, 'X5BLOCK_1')]`。
 
 `extract_runtime_blocks_from_cfg()` 按签名需要的名字提取参数。候选 `c0` 包含 `X3BLOCK_1=3984` 和
 `X3BLOCK_SUB_1=3984`，缺少 `X5BLOCK_1`，结果只有成员 0 的 `(256,)`。试运行把这组值作为位置参数
