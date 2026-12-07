@@ -1,4 +1,4 @@
-"""CUDA Norm 性能测试，包含与 NPU 性能测试一致的 75 个用例。"""
+"""CUDA Norm 性能测试，包含与 NPU 性能测试一致的 86 个用例。"""
 
 import atexit
 import csv
@@ -156,7 +156,7 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     )
 
 
-# 用例的算子链、输入与规约长度沿用 test_welford_norm_ori.py。
+# 用例的算子链、输入与规约长度沿用 test_welford_norm_perf_npu.py。
 # 本文件定义 CUDA 用例并在分配输入前选择 CUDA 设备。
 
 def forward_batchnorm(x, weight, bias):
@@ -2534,6 +2534,151 @@ def make_inputs_zj_djw_multi4ln_64_1(device_str="cuda:0", seed=42):
 
 
 # ===========================================================================
+# 新增的 11 个 FP16 用例沿用 NPU 版的算子、输入布局和规约长度。
+# ===========================================================================
+
+def forward_layernorm_npu_qianchuan_v4403_M374_N4544(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4544], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4403_M374_N4544(device_str="cuda:0"):
+    return (
+        rand_strided((374, 4544), (4544, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_qianchuan_v4403_M374_N5036(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [5036], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4403_M374_N5036(device_str="cuda:0"):
+    return (
+        rand_strided((374, 5036), (5036, 1), device=device_str, dtype=torch.float16),
+        rand_strided((5036,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((5036,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_qianchuan_v4952_M384_N4544(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4544], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4952_M384_N4544(device_str="cuda:0"):
+    return (
+        rand_strided((384, 4544), (4544, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_qianchuan_v4952_M384_N5036(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [5036], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4952_M384_N5036(device_str="cuda:0"):
+    return (
+        rand_strided((384, 5036), (5036, 1), device=device_str, dtype=torch.float16),
+        rand_strided((5036,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((5036,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_qianchuan_v4960_M361_N4544(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4544], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4960_M361_N4544(device_str="cuda:0"):
+    return (
+        rand_strided((361, 4544), (4544, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_qianchuan_v4960_M361_N4924(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4924], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_qianchuan_v4960_M361_N4924(device_str="cuda:0"):
+    return (
+        rand_strided((361, 4924), (4924, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4924,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4924,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4226], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226(device_str="cuda:0"):
+    return (
+        rand_strided((199, 4226), (4226, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4226,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4226,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [4544], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544(device_str="cuda:0"):
+    return (
+        rand_strided((199, 4544), (4544, 1), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((4544,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [5272], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272(device_str="cuda:0"):
+    return (
+        rand_strided((199, 5272), (5272, 1), device=device_str, dtype=torch.float16),
+        rand_strided((5272,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((5272,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976(arg0_1, arg1_1, arg2_1):
+    native_layer_norm = torch.ops.aten.native_layer_norm.default(arg0_1, [8976], arg1_1, arg2_1, 1e-06)
+    return native_layer_norm[0]
+
+
+def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976(device_str="cuda:0"):
+    return (
+        rand_strided((199, 8976), (8976, 1), device=device_str, dtype=torch.float16),
+        rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
+        rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+def forward_rmsnorm_npu_aweme_cvr_M320_N11704(arg0_1, arg1_1):
+    return torch.ops.aten.rms_norm.default(arg0_1, [11704], arg1_1, 1e-06)
+
+
+def make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704(device_str="cuda:0"):
+    return (
+        rand_strided((320, 11704), (11704, 1), device=device_str, dtype=torch.float16),
+        rand_strided((11704,), (1,), device=device_str, dtype=torch.float16),
+    )
+
+
+# ===========================================================================
 # Test case definitions
 # ===========================================================================
 
@@ -2725,6 +2870,52 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
     dict(name="zj_djw_multi4ln_64_1", category="zj_multi4_ln64", kind="zj_inlined",
          forward_fn="forward_zj_djw_multi4ln_64_1", inputs_fn="make_inputs_zj_djw_multi4ln_64_1",
          shape_str="1", dtype=torch.float16),
+
+    # --- 新增的 LayerNorm 和 RMSNorm 用例 ---
+    dict(name="layernorm_npu_qianchuan_v4403_M374_N4544", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4403_M374_N4544",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4403_M374_N4544",
+         shape_str="374x4544", dtype=torch.float16),
+    dict(name="layernorm_npu_qianchuan_v4403_M374_N5036", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4403_M374_N5036",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4403_M374_N5036",
+         shape_str="374x5036", dtype=torch.float16),
+    dict(name="layernorm_npu_qianchuan_v4952_M384_N4544", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4952_M384_N4544",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4952_M384_N4544",
+         shape_str="384x4544", dtype=torch.float16),
+    dict(name="layernorm_npu_qianchuan_v4952_M384_N5036", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4952_M384_N5036",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4952_M384_N5036",
+         shape_str="384x5036", dtype=torch.float16),
+    dict(name="layernorm_npu_qianchuan_v4960_M361_N4544", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4960_M361_N4544",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4960_M361_N4544",
+         shape_str="361x4544", dtype=torch.float16),
+    dict(name="layernorm_npu_qianchuan_v4960_M361_N4924", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_qianchuan_v4960_M361_N4924",
+         inputs_fn="make_inputs_layernorm_npu_qianchuan_v4960_M361_N4924",
+         shape_str="361x4924", dtype=torch.float16),
+    dict(name="layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226",
+         inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226",
+         shape_str="199x4226", dtype=torch.float16),
+    dict(name="layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544",
+         inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544",
+         shape_str="199x4544", dtype=torch.float16),
+    dict(name="layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272",
+         inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272",
+         shape_str="199x5272", dtype=torch.float16),
+    dict(name="layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
+         inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
+         shape_str="199x8976", dtype=torch.float16),
+    dict(name="rmsnorm_npu_aweme_cvr_M320_N11704", category="new_norm", kind="zj_inlined",
+         forward_fn="forward_rmsnorm_npu_aweme_cvr_M320_N11704",
+         inputs_fn="make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704",
+         shape_str="320x11704", dtype=torch.float16),
 ]
 
 # 规约轴长度写死映射表 (用例名 -> rnumel).
@@ -2805,6 +2996,19 @@ RNUMEL_MAP = {
     "zj_djw_multi2ln_512_u0_92x512": 8192,
     "zj_djw_multi3ln_64_64_1": 8192,
     "zj_djw_multi4ln_64_1": 8192,
+
+    # 新增的 LayerNorm 和 RMSNorm 用例保留原始规约长度。
+    "layernorm_npu_qianchuan_v4403_M374_N4544": 4544,
+    "layernorm_npu_qianchuan_v4403_M374_N5036": 5036,
+    "layernorm_npu_qianchuan_v4952_M384_N4544": 4544,
+    "layernorm_npu_qianchuan_v4952_M384_N5036": 5036,
+    "layernorm_npu_qianchuan_v4960_M361_N4544": 4544,
+    "layernorm_npu_qianchuan_v4960_M361_N4924": 4924,
+    "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4226": 4226,
+    "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544": 4544,
+    "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272": 5272,
+    "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976": 8976,
+    "rmsnorm_npu_aweme_cvr_M320_N11704": 11704,
 }
 
 
