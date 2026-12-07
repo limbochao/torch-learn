@@ -4,6 +4,11 @@ title: GPU 配置在 Ascend NPU 中的影响
 
 # GPU 配置在 Ascend NPU 中的影响
 
+2026-12-07 已按 Ascend/pytorch upstream master 重新核查其中 21 项 FakeTensor/图配置，
+见[最新 CSV](npu-compiler-config-upstream-master.csv)及[核查说明](npu-compiler-config-upstream-master.md)。
+这 21 项以新表为准。下文及原 CSV/Excel 是 2026-11-24 的历史快照；
+其中“npugraphs mutation 检查接口不匹配”是误读同名函数产生的旧结论，新说明已更正。
+
 原清单共 **48 项**，五个空缺列已逐项补齐。**21 项参与 NPU 的共用 FakeTensor 编译或 NPUGraph/Inductor 路径；另外 27 项在当前 NPU 快照中不支持，性能统一填“否／无影响”**。不支持项包括 6 项 CUDA、20 项 ROCm 和 1 项尚未接入 NPU 的 objgraph 配置。
 
 [完整 11 列 CSV](gpu-config-npu-impact.csv)保留原来的名称、用途、默认值、归属模块、文件和特性，可直接导入表格。[Excel 工作簿](../../../../artifacts/gpu-config-npu-impact-20261124/gpu-config-npu-impact.xlsx)包含原格式的补全表，以及逐项默认判定、生效路径和固定提交源码依据。
