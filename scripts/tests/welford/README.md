@@ -1,6 +1,8 @@
 # 大规约 Norm 性能用例
 
-当前 NPU 性能标准和对应的 CUDA 脚本各有 75 个 forward 用例，包括 10 个固定 FP32 场景和 65 个集成 LayerNorm 场景。固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
+最终版 NPU 和 CUDA 性能脚本各有 86 个 forward 用例，包括 10 个固定 FP32 场景、65 个规约宽度为
+8192 的集成用例，以及 11 个保留原始规约宽度的用例（10 个 LayerNorm 和 1 个 RMSNorm）。
+固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
@@ -8,14 +10,18 @@
 记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
 [Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
 记录此前测试尺寸下的 A5 与 RTX 4090 对照。
+[PR50830 通用优化与 A5 全量实测](../../../docs/notes/compiler/debugging/welford-pr50830-generic-a5-20261208.md)
+记录最终 NPU 套件 86 项的基线与优化对照、提交归因及超阈值用例的定向复测。
 
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_matrix.py` | CUDA 和 NPU 共用的 Norm 精度矩阵，对比 Inductor 与 eager |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
-| `test_welford_norm_ori.py` | 当前 NPU 性能标准，75 项，支持 Welford 开关对照 |
-| `test_welford_norm_perf_cuda.py` | 对应的 CUDA 性能脚本，独立运行相同的 75 项用例 |
+| `test_welford_norm_ori.py` | 75 项 NPU 性能基线，供五类用例的对照脚本使用 |
+| `test_welford_norm_perf_npu.py` | 最终版 NPU 性能用例，86 项，支持 Welford 开关对照 |
+| `test_welford_norm_perf_cuda.py` | 最终版 CUDA 性能用例，独立运行相同的 86 项 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
+| `run_welford_generic_study.py` | 使用独立 compiler overlay 对照五类原始用例，交替采集 eager/compiled |
 
 两个固定 LayerNorm 都有 8192 行，每行归约 8192 个元素。NPU 和 CUDA 使用相同的输入布局与算子链。
 modelA 由 `(y0, 512, 64, 16)` 视图转为 `(y0, 64, 8192)` 做 LayerNorm。
@@ -39,7 +45,7 @@ CUDA 使用上游 Inductor 的归约策略。配置检查 `TC_ENV_001` 仅在 NP
 ## CUDA
 
 需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。选择空闲 GPU 后，在仓库根目录执行以下命令。
-测试在仓库旁的临时目录运行 75 项，覆盖 10 个固定场景和 65 个集成用例。
+测试在仓库旁的临时目录运行 86 项。
 
 ```bash
 (
@@ -56,7 +62,70 @@ CUDA 始终采集 eager 和 Inductor。Welford 由 CUDA Inductor 选择，日志
 两端都在当前目录的 `result_*/` 下按相同的列写 `perf_summary.csv`，逐算子日志使用相同的字段。
 CUDA 从 Chrome trace 生成 `op_statistic.csv` 和 `kernel_details.csv`，将 10 次有效 forward 的设备 kernel 耗时之和除以 10。
 
+## NPU
+
+在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
+脚本顶部默认设置 `TORCHINDUCTOR_ENABLE_WELFORD=1` 和 `TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`。
+关闭组需切换脚本中的两行赋值为 Welford=0、LayerNorm V4=1，再启动新的 pytest 进程。
+
+```bash
+test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_perf_npu.py
+export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
+python -m pytest -q -s "$test_file"
+```
+
+默认执行全部 86 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。
+开启组采集 eager 和 Inductor，若 Inductor 耗时比同轮 eager 高出 5% 以上，用例记为失败并照常写入汇总。
+关闭组只采集 Inductor。每次 forward 的设备耗时为 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10。
+
 ## NPU 单项核验
+
+### PR 分支通用优化对照
+
+在 NPU_A5 容器的 `pta_213_case` 中，从工作目录运行。`--source-tree` 指向已拉取明确提交的
+Ascend/pytorch checkout；脚本复用已安装的 native wheel，复制该 checkout 的 compiler Python 文件到独立 overlay。
+它直接调用 `test_welford_norm_ori.py` 的原始构造函数和 forward，并记录源提交和文件哈希。
+
+```bash
+python <repo>/scripts/tests/welford/run_welford_generic_study.py \
+    --source-tree <pytorch-checkout> --output-dir <outside-repo>/five-cases \
+    --device 6 --rounds 3
+```
+
+`--device` 是已检查占用情况的物理卡编号，脚本设置可见设备后使用逻辑卡 0。
+`--cases` 可选 `groupnorm groupnorm_large instancenorm full_reduction tail_block`。
+每轮各采集 10 次 forward 的设备 kernel 总时间，交替执行 eager/compiled，
+并核对 OP Count、物理卡及 kernel 明细总和。性能统计不包含编译、输入创建和精度比较。
+普通输入比较 eager；tail 另检查全量 CPU FP64 参考。异常或精度失败会非零退出。
+
+每次使用新输出目录。仓库只保留最终表格；完整 `report.json`、profiler、DSL/IR 和缓存保存在仓库外。
+[五类用例分析](../../../docs/notes/compiler/debugging/welford-generic-five-cases.md)记录基线、优化归因与验证范围。
+
+### 候选扩展的冷编译成本
+
+`audit_welford_compile_cost.py` 对同一批 `output_code.py` 切换候选生成函数，
+逐项统计调优候选、去重后的编译变体、编译任务耗时和并行编译墙钟时间。
+生成 DSL 保持原样；各进程使用新的 Triton/Inductor 缓存，第二轮倒置策略顺序。
+
+```bash
+python <repo>/scripts/tests/welford/audit_welford_compile_cost.py \
+    --source-tree <pytorch-checkout> --overlay <study-run>/overlay \
+    --debug-root <study-run>/torch_compile_debug \
+    --output-dir <outside-repo>/compile-cost --device 0 --rounds 2 --compile-only
+```
+
+`--debug-root` 应是五项原始用例按默认顺序执行后生成的 debug 目录。
+`--baseline-revision` 与 `--candidate-revision` 指定候选函数所在提交；其余 compiler 代码使用 `--overlay`。
+`--count-only` 只枚举候选，不编译或执行 kernel。完整测量用 wrapper 的 `get_args()` 建立输入，
+启动器创建、调优和首次调用单独计时，不将 Python/NPU 初始化、图捕获、AOT 或 codegen 算入后端编译。
+`--count-only` 和 `--compile-only` 复用 DSL 中记录的 NPU 向量核数，避免候选枚举时查询设备属性。
+`--compile-only` 只编译，不创建输入或执行调优，适合只量化后端编译成本。
+编译后端自身仍可能查询硬件核数；可附加 `--device-info <profiler>/device_N/info.json.N`，
+将后端核数查询替换为该记录的 `ai_core_num`、`aiv_num`，并检查向量核数与 DSL 一致。
+该选项只用于编译对照；不会改写生成 DSL、tile 或编译选项。
+`compile_work_s` 是各并行任务耗时之和，不能当成用户实际等待时间；实际等待看 `compile_wall_s`。
+
+### 原始单项核验入口
 
 需要目标环境的 PyTorch、torch_npu、Triton 和 pytest。先在允许的空闲物理卡上设置
 `ASCEND_RT_VISIBLE_DEVICES`，映射后脚本使用逻辑卡 0。在仓库外工作目录执行：
@@ -73,23 +142,6 @@ layernorm layernorm_large rmsnorm rmsnorm_large
 batchnorm batchnorm_large groupnorm groupnorm_large
 instancenorm instancenorm_large full_reduction tail_block
 ```
-
-### 运行当前 NPU 性能标准
-
-在 A5 容器中激活 `pta_213_case`，设置 `ASCEND_RT_VISIBLE_DEVICES`，从仓库外目录运行。
-默认开启 Welford，采集 eager 和 Inductor。关闭组设 `TORCHINDUCTOR_ENABLE_WELFORD=0`、
-`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`，单独采集 Inductor。每次切换后启动新的 pytest 进程。
-
-```bash
-test_file=/path/to/torch-learn/scripts/tests/welford/test_welford_norm_ori.py
-export TORCHINDUCTOR_ENABLE_WELFORD=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0
-export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
-python -m pytest -q -s "$test_file"
-```
-
-默认执行全部 75 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。每轮汇总写到当前目录的 `result_*/perf_summary.csv`。
-开启组会把超过同轮 eager 5% 的用例记为失败，已采集时间仍写入汇总。
-NPU 以 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10，得到每次 forward 的设备耗时。
 
 ### 核验入口输出
 
