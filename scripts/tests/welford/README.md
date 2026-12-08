@@ -10,6 +10,8 @@
 记录 10 项 Welford 用例的开关对照、计时修正、逐项优化实验与 tail_block 的精度检查。
 [Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
 记录此前测试尺寸下的 A5 与 RTX 4090 对照。
+[PR50830 通用优化与 A5 全量实测](../../../docs/notes/compiler/debugging/welford-pr50830-generic-a5-20261208.md)
+记录最终 NPU 套件 86 项的基线与优化对照、提交归因及超阈值用例的定向复测。
 
 | 文件 | 用途 |
 | --- | --- |
