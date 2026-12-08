@@ -21,6 +21,7 @@ from tools.cuda_profiler import CudaProfileParser, TorchCudaProfiler
 
 EPSILON = 1e-6
 _PROF_ACTIVE_ITERS = 10
+_PROF_TOTAL_ITERS = 26
 _WELFORD_DEGRADE_THRESHOLD = 5.0
 _WELFORD_MODE = "默认"
 
@@ -64,19 +65,16 @@ atexit.register(_write_perf_summary_csv)
 
 
 def profile_forward(fn, args, prof_dir):
-    """从一轮 CUDA trace 统计 10 次有效 forward 内的 kernel 时间。"""
-    wait, warmup, skip_first = 1, 1, 1
-    first_active_step = skip_first + wait + warmup
-    last_active_step = first_active_step + _PROF_ACTIVE_ITERS
+    """同步每个 profiler step，预热 10 次后采集 10 次 forward 的设备耗时。"""
     profiler = TorchCudaProfiler(
-        prof_dir, wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1,
-        skip_first=skip_first, activities=("CUDA",),
+        prof_dir, wait=1, warmup=10, active=_PROF_ACTIVE_ITERS, repeat=1,
+        skip_first=1, activities=("CUDA",),
     )
+    torch.cuda.synchronize()
     with profiler.profile() as prof:
-        for step in range(1, 17):
+        for _ in range(_PROF_TOTAL_ITERS):
             _ = fn(*args)
-            if step in (first_active_step, last_active_step):
-                torch.cuda.synchronize()
+            torch.cuda.synchronize()
             prof.step()
 
     if len(profiler.trace_paths) != 1:

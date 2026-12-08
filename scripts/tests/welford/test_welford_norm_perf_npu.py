@@ -54,6 +54,7 @@ EPSILON = 1e-6
 
 # profiler schedule 中 active 采样的迭代次数 (用于 Total Time 求和后取平均)
 _PROF_ACTIVE_ITERS = 10
+TOTAL_STEP = 26
 
 # 劣化验收阈值: 开启welford的inductor 相比 eager 耗时不超过 eager 的 105%
 # ============================================================
@@ -133,11 +134,12 @@ def skip_if_no_npu():
         pytest.skip("NPU is not available")
 
 
-def run_profiler(fn, args, prof_dir, num_iters=16):
-    """
-    使用 torch_npu.profiler 采集性能数据.
-    复刻 modelA 的 profiler 配置: wait=1, warmup=1, active=10, repeat=1, skip_first=1.
-    """
+def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
+    """同步每个 profiler step，预热 10 次后采集 10 次 forward 的设备耗时。"""
+    wait, warmup, skip_first = 1, 10, 1
+    if num_iters < skip_first + wait + warmup + _PROF_ACTIVE_ITERS:
+        raise ValueError(f"num_iters={num_iters} is too small to capture {_PROF_ACTIVE_ITERS} active forwards")
+
     if os.path.exists(prof_dir):
         shutil.rmtree(prof_dir)
     os.makedirs(prof_dir, exist_ok=True)
@@ -149,6 +151,7 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         data_simplification=False,
     )
 
+    torch.npu.synchronize()
     with torch_npu.profiler.profile(
         activities=[torch_npu.profiler.ProfilerActivity.NPU],
         on_trace_ready=tensorboard_trace_handler(prof_dir),
@@ -156,17 +159,16 @@ def run_profiler(fn, args, prof_dir, num_iters=16):
         profile_memory=False,
         with_stack=False,
         schedule=torch_npu.profiler.schedule(
-            wait=1, warmup=1, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=1
+            wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
         ),
         with_flops=False,
         with_modules=False,
         experimental_config=experimental_config,
     ) as prof:
-        prof.start()
         for _ in range(num_iters):
             _ = fn(*args)
+            torch.npu.synchronize()
             prof.step()
-        prof.stop()
 
     return prof_dir
 
@@ -535,8 +537,6 @@ def test_TC_TAIL_PERF_001_tail_block_perf():
 #   union_residual_ln2 x2 / zj_inlined x37  (合计 65 条, norm.py 实收口径)
 # 所有用例规约轴已放大至 >4096 (非 persistent), 形状打破原模型语义仅保留算子链形态.
 # ============================================================
-
-TOTAL_STEP = 16  # profiler iterations (wait=1, warmup=1, active=10, skip_first=1 + margin)
 
 # ===========================================================================
 # Forward factory functions
