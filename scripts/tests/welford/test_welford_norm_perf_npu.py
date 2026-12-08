@@ -45,7 +45,9 @@ import csv
 import glob
 import shutil
 import atexit
+from contextlib import nullcontext
 from datetime import datetime
+from tempfile import TemporaryDirectory
 from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
@@ -151,24 +153,34 @@ def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
         data_simplification=False,
     )
 
-    torch.npu.synchronize()
-    with torch_npu.profiler.profile(
-        activities=[torch_npu.profiler.ProfilerActivity.NPU],
-        on_trace_ready=tensorboard_trace_handler(prof_dir),
-        record_shapes=False,
-        profile_memory=False,
-        with_stack=False,
-        schedule=torch_npu.profiler.schedule(
-            wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
-        ),
-        with_flops=False,
-        with_modules=False,
-        experimental_config=experimental_config,
-    ) as prof:
-        for _ in range(num_iters):
-            _ = fn(*args)
-            torch.npu.synchronize()
-            prof.step()
+    keep_full_profile = os.environ.get("WELFORD_KEEP_FULL_PROFILE") == "1"
+    profile_output = nullcontext(prof_dir) if keep_full_profile else TemporaryDirectory(dir=prof_dir)
+    with profile_output as trace_dir:
+        torch.npu.synchronize()
+        with torch_npu.profiler.profile(
+            activities=[torch_npu.profiler.ProfilerActivity.NPU],
+            on_trace_ready=tensorboard_trace_handler(trace_dir, async_mode=False),
+            record_shapes=False,
+            profile_memory=False,
+            with_stack=False,
+            schedule=torch_npu.profiler.schedule(
+                wait=wait, warmup=warmup, active=_PROF_ACTIVE_ITERS, repeat=1, skip_first=skip_first
+            ),
+            with_flops=False,
+            with_modules=False,
+            experimental_config=experimental_config,
+        ) as prof:
+            for _ in range(num_iters):
+                _ = fn(*args)
+                torch.npu.synchronize()
+                prof.step()
+
+        if not keep_full_profile:
+            for csv_name in ("op_statistic.csv", "kernel_details.csv"):
+                for csv_path in glob.iglob(os.path.join(trace_dir, "**", csv_name), recursive=True):
+                    output_path = os.path.join(prof_dir, os.path.relpath(csv_path, trace_dir))
+                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                    shutil.copy2(csv_path, output_path)
 
     return prof_dir
 

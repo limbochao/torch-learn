@@ -77,6 +77,8 @@ python -m pytest -q -s "$test_file"
 默认执行全部 86 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。
 开启组采集 eager 和 Inductor，若 Inductor 耗时比同轮 eager 高出 5% 以上，用例记为失败并照常写入汇总。
 关闭组只采集 Inductor。每次 forward 的设备耗时为 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10。
+NPU 的 `result_*/` 默认只保留 `perf_summary.csv` 以及各次采集的 `op_statistic.csv` 和 `kernel_details.csv`。
+设置 `WELFORD_KEEP_FULL_PROFILE=1` 可同时保留时间线、原始采集和日志等完整 profiler 产物。
 
 ## NPU 单项核验
 
