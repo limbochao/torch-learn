@@ -56,7 +56,10 @@ def main():
     parser.add_argument("baseline", type=Path, help="Artifacts directory from compare_eager_compile.py.")
     parser.add_argument("--data", type=Path, help="Use the same captured data.pth as the baseline, if provided.")
     parser.add_argument("--device", default="npu:0")
-    parser.add_argument("--print-sums", action="store_true", help="Insert tl.device_print after each tl.sum.")
+    parser.add_argument(
+        "--print-sums", nargs="?", const="both", choices=("both", "residual", "centered-squared"),
+        help="Insert tl.device_print after both sums or after the selected sum.",
+    )
     args = parser.parse_args()
 
     import torch_npu  # noqa: F401 - registers the NPU device.
@@ -65,11 +68,14 @@ def main():
     inputs = [value.to(args.device) for value in load_inputs(args.data)]
     baseline = torch.load(args.baseline / "outputs.pth", map_location="cpu", weights_only=True)
     source = (args.baseline / "output_code_0.py").read_text(encoding="utf-8")
-    replay_dir = args.baseline / "mask-replay"
-    if args.print_sums:
+    if args.print_sums in ("both", "residual"):
         source = add_sum_print(source, "tmp5", "tmp3", "layernorm sum residual")
+    if args.print_sums in ("both", "centered-squared"):
         source = add_sum_print(source, "tmp12", "tmp10", "layernorm sum centered squared")
-        replay_dir = args.baseline / "sum-print-replay"
+    if args.print_sums:
+        replay_dir = args.baseline / "sum-print-replay" / args.print_sums
+    else:
+        replay_dir = args.baseline / "mask-replay"
     mean_mask = restore_mask(source, "tmp5", "tmp3")
     variance_mask = restore_mask(source, "tmp12", "tmp10")
     both_masks = restore_mask(mean_mask, "tmp12", "tmp10")

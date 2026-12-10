@@ -42,14 +42,15 @@ python "$layernorm_repro/check_ub_address.py" "$layernorm_run/baseline"
 
 ## 打印两次归约的结果
 
-在同一份基线上加 `--print-sums`，让四种 mask 对照在两处 `tl.sum` 后分别打印残差和中心化平方的归约结果。
+在同一份基线上用 `--print-sums centered-squared`，让四种 mask 对照打印第二次归约的中心化平方和。
+用 `--print-sums residual` 查看第一次归约的残差和，单独传入 `--print-sums` 打印两处。
 
 ~~~bash
 TRITON_DEVICE_PRINT=1 \
 TORCHINDUCTOR_CACHE_DIR="$layernorm_run/cache-print/inductor" \
 TRITON_CACHE_DIR="$layernorm_run/cache-print/triton" \
-python "$layernorm_repro/replay_reduction_masks.py" "$layernorm_run/baseline" --print-sums
+python "$layernorm_repro/replay_reduction_masks.py" "$layernorm_run/baseline" --print-sums centered-squared
 ~~~
 
-用原始数据重放时同样附加 `--data`。插桩产物写入 `baseline/sum-print-replay/`。对照 `unmasked outputs match original baseline`
-核对开启打印后两处 mask 均消减的输出是否仍与原始基线一致。
+用原始数据重放时同样附加 `--data`。插桩产物按打印位置写入 `baseline/sum-print-replay/` 下的子目录。
+用 `unmasked outputs match original baseline` 核对两处 mask 均消减的输出是否与未插桩的基线一致。
