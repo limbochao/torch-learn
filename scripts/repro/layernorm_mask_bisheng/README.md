@@ -39,3 +39,17 @@ python "$layernorm_repro/check_ub_address.py" "$layernorm_run/baseline"
 ~~~
 
 使用原始输入时，三条 Python 命令都附加同一个 `--data /path/to/data.pth`。
+
+## 打印两次归约的结果
+
+在同一份基线上加 `--print-sums`，让四种 mask 对照在两处 `tl.sum` 后分别打印残差和中心化平方的归约结果。
+
+~~~bash
+TRITON_DEVICE_PRINT=1 \
+TORCHINDUCTOR_CACHE_DIR="$layernorm_run/cache-print/inductor" \
+TRITON_CACHE_DIR="$layernorm_run/cache-print/triton" \
+python "$layernorm_repro/replay_reduction_masks.py" "$layernorm_run/baseline" --print-sums
+~~~
+
+用原始数据重放时同样附加 `--data`。插桩产物写入 `baseline/sum-print-replay/`。对照 `unmasked outputs match original baseline`
+核对开启打印后两处 mask 均消减的输出是否仍与原始基线一致。
