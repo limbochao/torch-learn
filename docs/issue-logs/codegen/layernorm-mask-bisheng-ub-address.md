@@ -5,9 +5,10 @@ published: false
 
 # PR 51140 后 LayerNorm 精度回归与 Bisheng UB 地址取证
 
-Ascend 950 上的融合 LayerNorm 在中心化时读错了每行前 64 个 FP32 元素。LLVM IR 为残差写入和读回指定了同一个
-片上缓冲区（Unified Buffer，UB）基址 `0x19840`。Bisheng 生成读回指令时漏写地址的高 16 位，实际基址变为
-`0x9840`。使用这个错地址从原始输入取数，可以精确复现板上的归一化输出。
+Ascend 950 上的融合 LayerNorm 在中心化时读错了每行前 64 个 FP32 元素。原始两次 `sum` 的 kernel 中，
+LLVM IR 为残差写入和读回指定了同一个片上缓冲区（Unified Buffer，UB）基址 `0x19840`。
+Bisheng 生成读回指令时漏写地址的高 16 位，实际基址变为 `0x9840`。同一输入上的 Welford SIMD 路径也出现了
+UB 基址高位丢失，两条路径都能按错地址逐位重建归一化输出。
 
 PR #51140 的 `_reduction_value_masks()` 在 persistent reduction 的归约轴均满足常量 mask 条件时，省去归约输入上冗余的
 轴 mask。这个用例的两处 `tl.where` 因此消失，CANN 将残差写入和后续读取融合进同一个向量函数，触发了错误的地址生成。
@@ -45,8 +46,7 @@ def layernorm(lhs, rhs, weight, bias):
 
 ## 问题 DSL 和 mask 对照
 
-以下是原始失败用例和 master 重编译生成的两份 DSL，保留 Triton kernel 的完整函数体，省略 Inductor wrapper、
-autotune 装饰器和环境相关 metadata。
+以下代码块保留 `@triton.jit` 的完整 kernel 签名和函数体。master 的失败版和通过版使用复现设置表中的同一组 launch 参数。
 
 ### 原始用例 dump
 
@@ -138,10 +138,58 @@ def triton_per_fused_add_div_expand_mul_pow_rsqrt_s_0(in_out_ptr0, in_out_ptr1, 
         tl.store(out_ptr1 + (r1 + 768*x0), tmp21, x0_mask)
 ~~~
 
-两份 DSL 的均值和方差都使用 `tl.sum(..., 1)` 沿列归约。按本次固定配置，每个 Triton program 处理 16 行，
+原始 dump 和 master 失败版都使用 `tl.sum(..., 1)` 沿列归约。按本次固定配置，每个 Triton program 处理 16 行，
 每行覆盖全部 768 列，共 `512 / 16 = 32` 个 program。对 `program_id = 31`，`x0` 是 `496–511`，上界是 512，因此最后一块的
 `x0_mask` 也全为真。`r1_mask` 在 DSL 中已经是常量 `True`。这次对照里的 `tl.where(mask, value, 0)`
 对所有归约元素都返回原值。
+
+### master 保留两处归约 mask 后的 DSL（精度正常）
+
+端到端对照让 `_reduction_value_masks()` 返回原 mask，再用相同的输入和分块执行 `torch.compile`。
+`keep-masks/output_code_0.py` 中，`tmp5 = tl.where(..., tmp3, 0)` 筛选求均值的残差，
+`tmp13 = tl.where(..., tmp11, 0)` 筛选求方差的中心化平方。四个输出均通过 eager 对照。
+
+~~~python
+@triton.jit
+def triton_per_fused_add_div_expand_mul_pow_rsqrt_s_0(in_out_ptr0, in_out_ptr1, in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr0, out_ptr1, x0_numel, r1_numel, X0BLOCK, X0BLOCK_SUB : tl.constexpr):
+    R1BLOCK_SUB: tl.constexpr = 768
+    x0_offset = tl.program_id(0) * X0BLOCK
+    base_x0= tl.arange(0, X0BLOCK_SUB)
+    loops_x0 = (X0BLOCK + X0BLOCK_SUB - 1) // X0BLOCK_SUB
+    base_r1= tl.arange(0, R1BLOCK_SUB)
+    loops_r1 = (r1_numel + R1BLOCK_SUB - 1) // R1BLOCK_SUB
+    for loop_x0 in range(loops_x0):
+        x0 = x0_offset + (loop_x0 * X0BLOCK_SUB) + base_x0[:,None]
+        x0_mask = x0 < min(X0BLOCK+x0_offset, x0_numel)
+        r1 = base_r1[None,:]
+        r1_mask = True
+        tmp0 = tl.load(in_ptr0 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp1 = tl.load(in_ptr1 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp20 = tl.load(in_ptr2 + (r1), None)
+        tmp22 = tl.load(in_ptr3 + (r1), None)
+        tmp2 = tmp0 + tmp1
+        tmp3 = tl.broadcast_to(tmp2, [X0BLOCK_SUB, R1BLOCK_SUB])
+        tmp5 = tl.where(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(x0_mask)) & tl.full([X0BLOCK_SUB], True, tl.int1)).reshape([X0BLOCK_SUB, 1])), [X0BLOCK_SUB, R1BLOCK_SUB]), tmp3, 0)
+        tmp6 = tl.sum(tmp5, 1).reshape(X0BLOCK_SUB, 1)
+        tmp7 = tl.full([1, 1], 0.0013020833333333333, tl.float32)
+        tmp8 = tmp6 * tmp7
+        tmp9 = tmp2 - tmp8
+        tmp10 = tmp9 * tmp9
+        tmp11 = tl.broadcast_to(tmp10, [X0BLOCK_SUB, R1BLOCK_SUB])
+        tmp13 = tl.where(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(x0_mask)) & tl.full([X0BLOCK_SUB], True, tl.int1)).reshape([X0BLOCK_SUB, 1])), [X0BLOCK_SUB, R1BLOCK_SUB]), tmp11, 0)
+        tmp14 = tl.sum(tmp13, 1).reshape(X0BLOCK_SUB, 1)
+        tmp15 = tmp14 * tmp7
+        tmp16 = tl.full([1, 1], 1e-12, tl.float32)
+        tmp17 = tmp15 + tmp16
+        tmp18 = libdevice.rsqrt(tmp17)
+        tmp19 = tmp9 * tmp18
+        tmp21 = tmp19 * tmp20
+        tmp23 = tmp21 + tmp22
+        tl.store(out_ptr0 + (r1 + 768*x0), tmp2, x0_mask)
+        tl.store(in_out_ptr0 + (x0), tmp8, x0_mask)
+        tl.store(in_out_ptr1 + (x0), tmp18, x0_mask)
+        tl.store(out_ptr1 + (r1 + 768*x0), tmp23, x0_mask)
+~~~
 
 ### 固定配置下的三种 mask 恢复
 
@@ -331,6 +379,132 @@ print((predicted_rstd - rstd).abs().max().item())
 | 向量函数划分 | `cann-trace/cann_unmasked` 和 `cann-trace/cann_mean_mask` 下的 `passes/builtin_module_no-symbol-name/8_outline-vector-function.mlir`，对比 `outlined_vf_2` 及其调用点 |
 | 残差基址和读写偏移 | `cann-trace/cann_unmasked/temps/kernel.ll` 第 89–92、186–193、500 行 |
 | 地址构造指令 | `cann-trace/cann_unmasked/temps/kernel.disasm` 的 `0x7c0–0x7ec`、`0x880–0x900`，对照 `cann-trace/cann_mean_mask/temps/kernel.disasm` 的 `0x8e8–0x93c`、`0x9e4–0xa5c` |
+
+## Welford SIMD 的完整 DSL 对照
+
+用同一份 FP32 输入，将原始用例的 LayerNorm 计算换成
+`aten.native_layer_norm.default(residual, [768], weight, bias, 1e-12)`。编译时设置
+`TORCHINDUCTOR_ENABLE_WELFORD=1`、`TORCHINDUCTOR_ASCEND_WELFORD_TWO_PASS=1` 和
+`TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1`。autotune 选中 `SIMD`。后续重放固定使用该分块，参数为
+`compile_mode=simd`、`X0BLOCK=X0BLOCK_SUB=16`、`R1BLOCK_SUB=768`、`num_warps=1`、`num_stages=2`、`multibuffer=False`。
+
+### Welford SIMD 失败版
+
+`tmp4_acc_sum` 对残差求和并计算均值，`tmp4_acc_m2` 对中心化值的平方求和。
+两处归约输入都直接进入 `tl.sum`，读写继续使用 `x0_mask`。
+
+~~~python
+@triton.jit
+def triton_per_fused_add_native_layer_norm_0(in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr0, out_ptr1, out_ptr3, out_ptr4, x0_numel, r1_numel, X0BLOCK, X0BLOCK_SUB : tl.constexpr):
+    R1BLOCK_SUB: tl.constexpr = 768
+    x0_offset = tl.program_id(0) * X0BLOCK
+    base_x0= tl.arange(0, X0BLOCK_SUB)
+    base_r1= tl.arange(0, R1BLOCK_SUB)
+    for x0_loop_offset in range(x0_offset, min(x0_offset + X0BLOCK, x0_numel), X0BLOCK_SUB):
+        x0 = x0_loop_offset + base_x0[:,None]
+        x0_mask = x0 < min(X0BLOCK+x0_offset, x0_numel)
+        tmp4_acc_m2 = tl.zeros([X0BLOCK_SUB, 1], tl.float32)
+        tmp4_acc_sum = tl.zeros([X0BLOCK_SUB, 1], tl.float32)
+        r1 = base_r1[None,:]
+        r1_mask = True
+        tmp0 = tl.load(in_ptr0 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp1 = tl.load(in_ptr1 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp2 = tmp0 + tmp1
+        tmp3 = tl.reshape(tmp2, [X0BLOCK_SUB, R1BLOCK_SUB])
+        tmp4_acc_sum += tl.sum(tmp3, axis=1, keep_dims=True)
+        tmp5 = tmp4_acc_sum / 768.0
+        tmp8 = tmp3 - tmp5
+        tmp4_acc_m2 += tl.sum(tmp8 * tmp8, axis=1, keep_dims=True)
+        tl.store(out_ptr0 + (r1 + 768*x0), tmp2, x0_mask)
+        tmp6 = tmp4_acc_m2
+        tmp7 = tl.full([X0BLOCK_SUB, 1], 768.0, tl.float32)
+        tmp9 = tmp5.reshape([X0BLOCK_SUB, 1])
+        tmp10 = tmp6.reshape([X0BLOCK_SUB, 1])
+        tmp11 = tmp7.reshape([X0BLOCK_SUB, 1])
+        r1 = base_r1[None,:]
+        r1_mask = True
+        tmp19 = tl.load(in_ptr2 + (r1), None)
+        tmp21 = tl.load(in_ptr3 + (r1), None)
+        tmp12 = tmp2 - tmp9
+        tmp13 = tl.full([1, 1], 768.0, tl.float32)
+        tmp14 = (tmp10 / tmp13)
+        tmp15 = tl.full([1, 1], 1e-12, tl.float32)
+        tmp16 = tmp14 + tmp15
+        tmp17 = libdevice.rsqrt(tmp16)
+        tmp18 = tmp12 * tmp17
+        tmp20 = tmp18 * tmp19
+        tmp22 = tmp20 + tmp21
+        tl.store(out_ptr3 + (r1 + 768*x0), tmp22, x0_mask)
+        tl.store(out_ptr4 + (x0), tmp17, x0_mask)
+        tl.store(out_ptr1 + (x0), tmp9, x0_mask)
+~~~
+
+### Welford SIMD 恢复两处归约 mask 后的通过版
+
+固定分块重放失败版，在两处 `tl.sum` 的输入上各补回一个 `tl.where(x0_mask, ..., 0.0)`。
+原样重放的四个输出与失败版逐元素一致，补回 mask 后四个输出均通过 eager 对照。
+
+~~~python
+@triton.jit
+def triton_per_fused_add_native_layer_norm_0(in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr0, out_ptr1, out_ptr3, out_ptr4, x0_numel, r1_numel, X0BLOCK, X0BLOCK_SUB : tl.constexpr):
+    R1BLOCK_SUB: tl.constexpr = 768
+    x0_offset = tl.program_id(0) * X0BLOCK
+    base_x0= tl.arange(0, X0BLOCK_SUB)
+    base_r1= tl.arange(0, R1BLOCK_SUB)
+    for x0_loop_offset in range(x0_offset, min(x0_offset + X0BLOCK, x0_numel), X0BLOCK_SUB):
+        x0 = x0_loop_offset + base_x0[:,None]
+        x0_mask = x0 < min(X0BLOCK+x0_offset, x0_numel)
+        tmp4_acc_m2 = tl.zeros([X0BLOCK_SUB, 1], tl.float32)
+        tmp4_acc_sum = tl.zeros([X0BLOCK_SUB, 1], tl.float32)
+        r1 = base_r1[None,:]
+        r1_mask = True
+        tmp0 = tl.load(in_ptr0 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp1 = tl.load(in_ptr1 + (r1 + 768*x0), x0_mask, other=0.0)
+        tmp2 = tmp0 + tmp1
+        tmp3 = tl.reshape(tmp2, [X0BLOCK_SUB, R1BLOCK_SUB])
+        tmp4_acc_sum += tl.sum(tl.where(x0_mask, tmp3, 0.0), axis=1, keep_dims=True)
+        tmp5 = tmp4_acc_sum / 768.0
+        tmp8 = tmp3 - tmp5
+        tmp4_acc_m2 += tl.sum(tl.where(x0_mask, tmp8 * tmp8, 0.0), axis=1, keep_dims=True)
+        tl.store(out_ptr0 + (r1 + 768*x0), tmp2, x0_mask)
+        tmp6 = tmp4_acc_m2
+        tmp7 = tl.full([X0BLOCK_SUB, 1], 768.0, tl.float32)
+        tmp9 = tmp5.reshape([X0BLOCK_SUB, 1])
+        tmp10 = tmp6.reshape([X0BLOCK_SUB, 1])
+        tmp11 = tmp7.reshape([X0BLOCK_SUB, 1])
+        r1 = base_r1[None,:]
+        r1_mask = True
+        tmp19 = tl.load(in_ptr2 + (r1), None)
+        tmp21 = tl.load(in_ptr3 + (r1), None)
+        tmp12 = tmp2 - tmp9
+        tmp13 = tl.full([1, 1], 768.0, tl.float32)
+        tmp14 = (tmp10 / tmp13)
+        tmp15 = tl.full([1, 1], 1e-12, tl.float32)
+        tmp16 = tmp14 + tmp15
+        tmp17 = libdevice.rsqrt(tmp16)
+        tmp18 = tmp12 * tmp17
+        tmp20 = tmp18 * tmp19
+        tmp22 = tmp20 + tmp21
+        tl.store(out_ptr3 + (r1 + 768*x0), tmp22, x0_mask)
+        tl.store(out_ptr4 + (x0), tmp17, x0_mask)
+        tl.store(out_ptr1 + (x0), tmp9, x0_mask)
+~~~
+
+| Welford SIMD 重放 | 残差 max abs | 均值 max abs | 归一化输出 max abs | `rstd` max abs |
+| --- | ---: | ---: | ---: | ---: |
+| 两处归约输入均无 mask | 0 | `1.4901161e-8` | `4.475325` | `0.039008915` |
+| 仅恢复均值 mask | 0 | `1.4901161e-8` | `7.1525574e-7` | `1.1920929e-7` |
+| 仅恢复方差 mask | 0 | `1.4901161e-8` | `7.1525574e-7` | `1.1920929e-7` |
+| 同时恢复两处 mask | 0 | `1.4901161e-8` | `7.1525574e-7` | `1.1920929e-7` |
+
+失败版的 Bisheng 反汇编也显示首个残差向量回读时丢失了 UB 基址高位。`0x780` 的
+`SMOVI S66, #32832` 和 `0x784` 的 `SMOVK S66, #1, #1` 为 `0x7ac` 的残差写入构造了基址
+`0x18040`。`0x830` 改写了 `S66`，`0x840` 只将低半字 `0x8040` 写回，导致 `0x8b8`
+从 `0x8040 + row * 3072` 读取每行首个 FP32 向量。用该地址重建的归一化输出和板上输出逐位一致，
+重算的 `rstd` 和板上输出的最大绝对误差为 `1.3354733e-7`。
+
+Welford 原始产物位于 `<case-dir>/welford-check`，包括 `native/output_code_0.py`、`native/kernel.disasm`、
+`mask-replay/both_masks/output_code.py`、`replay_welford_masks.log` 和 `welford-ub-reconstruction.log`。
 
 ## 修复位置和验证范围
 
