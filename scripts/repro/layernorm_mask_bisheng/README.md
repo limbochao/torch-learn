@@ -54,3 +54,38 @@ python "$layernorm_repro/replay_reduction_masks.py" "$layernorm_run/baseline" --
 
 用原始数据重放时同样附加 `--data`。插桩产物按打印位置写入 `baseline/sum-print-replay/` 下的子目录。
 用 `unmasked outputs match original baseline` 核对两处 mask 均消减的输出是否与未插桩的基线一致。
+
+## 保留 `kernel.ll` 并打印路径
+
+在 NPU_A5 已激活 `pta_213_case` 并加载 CANN 的 Bash 中，沿用上面的 `layernorm_repro` 和 `layernorm_run`。
+下面的命令用已有基线重放四种 mask 配置，只打印第二次归约。基线使用原始数据时，在 Python 调用中加同一个 `--data` 参数。
+
+~~~bash
+(
+  set -eo pipefail
+  llvm_run=$(mktemp -d "$layernorm_run/llvm.XXXXXXXX")
+  mkdir "$llvm_run/baseline"
+  cp "$layernorm_run"/baseline/{output_code_0.py,outputs.pth} "$llvm_run/baseline/"
+  cd "$llvm_run"
+
+  printf '运行日志 %s\n' "$llvm_run/replay.log"
+  status=0
+  INDUCTOR_ASCEND_DEBUG=1 TRITON_DEVICE_PRINT=1 TRITON_INTERPRET=0 TORCHINDUCTOR_COMPILE_THREADS=1 \
+  TRITON_DUMP_DIR="$llvm_run/dump" TRITON_CACHE_DIR="$llvm_run/triton" TORCHINDUCTOR_CACHE_DIR="$llvm_run/inductor" \
+  python "$layernorm_repro/replay_reduction_masks.py" baseline \
+    --print-sums centered-squared > "$llvm_run/replay.log" 2>&1 || status=$?
+
+  ll=$(find "$llvm_run" -type f -name kernel.ll -size +0c | sort)
+  if [[ -z $ll ]]; then
+    tail -n 20 "$llvm_run/replay.log" >&2
+    exit 1
+  fi
+  printf 'kernel.ll 路径\n%s\n' "$ll"
+  printf '\nBiSheng 编译命令\n'
+  sed -n '/^\[DEBUG\] cmd_list: .*bishengir-compile/s/^\[DEBUG\] cmd_list: //p' "$llvm_run/replay.log"
+  exit "$status"
+)
+~~~
+
+终端会列出 `kernel.ll` 的绝对路径和完整的 BiSheng 编译命令。每条命令里的 `--save-temps` 指向对应 `kernel.ll` 的目录。
+LLVM IR 保存在本次 `llvm.*` 目录下的 `dump/<hash>/bishengir-*/kernel.ll`，完整运行日志保存在 `replay.log`。
