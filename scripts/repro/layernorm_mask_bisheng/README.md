@@ -57,54 +57,20 @@ python "$layernorm_repro/replay_reduction_masks.py" "$layernorm_run/baseline" --
 
 ## 保留 `kernel.ll` 并打印路径
 
-在 NPU_A5 上激活 `pta_213_case` 并加载 CANN 后，从 `torch-learn` 根目录复制运行整段命令。
-命令会在新的临时目录生成基线，然后重放四种 mask 配置，在 `replay.log` 中记录第二次归约的打印结果。
-如需使用原始数据，将 `data_args=()` 改成 `data_args=(--data /绝对路径/data.pth)`。
+在 NPU_A5 上激活 `pta_213_case` 并加载 CANN 后，从 `torch-learn` 根目录运行。
 
 ~~~bash
-(
-  set -euo pipefail
-  layernorm_repro="$PWD/scripts/repro/layernorm_mask_bisheng"
-  if [[ ! -f "$layernorm_repro/compare_eager_compile.py" ]]; then
-    printf '请从 torch-learn 根目录运行。\n' >&2
-    exit 1
-  fi
-  llvm_run=$(mktemp -d "$(realpath "${TMPDIR:-/tmp}")/layernorm-llvm.XXXXXXXX")
-  baseline="$llvm_run/baseline"
-  data_args=()
-  cd "$llvm_run"
-
-  export TRITON_INTERPRET=0 TORCHINDUCTOR_COMPILE_THREADS=1
-  printf '基线日志 %s\n' "$llvm_run/baseline.log"
-  baseline_status=0
-  INDUCTOR_ASCEND_DEBUG=0 TRITON_DEVICE_PRINT=0 \
-  TORCHINDUCTOR_CACHE_DIR="$llvm_run/cache-baseline/inductor" TRITON_CACHE_DIR="$llvm_run/cache-baseline/triton" \
-  python "$layernorm_repro/compare_eager_compile.py" --artifacts "$baseline" "${data_args[@]}" \
-    > "$llvm_run/baseline.log" 2>&1 || baseline_status=$?
-  if (( baseline_status > 1 )) || [[ ! -s "$baseline/output_code_0.py" || ! -s "$baseline/outputs.pth" ]]; then
-    tail -n 20 "$llvm_run/baseline.log" >&2
-    exit 1
-  fi
-
-  printf '重放日志 %s\n' "$llvm_run/replay.log"
-  status=0
-  INDUCTOR_ASCEND_DEBUG=1 TRITON_DEVICE_PRINT=1 \
-  TRITON_DUMP_DIR="$llvm_run/dump" TRITON_CACHE_DIR="$llvm_run/triton" TORCHINDUCTOR_CACHE_DIR="$llvm_run/inductor" \
-  python "$layernorm_repro/replay_reduction_masks.py" "$baseline" --print-sums centered-squared "${data_args[@]}" \
-    > "$llvm_run/replay.log" 2>&1 || status=$?
-
-  ll=$(find "$llvm_run" -type f -name kernel.ll -size +0c | sort)
-  if [[ -z $ll ]]; then
-    tail -n 20 "$llvm_run/replay.log" >&2
-    exit 1
-  fi
-  printf 'kernel.ll 路径\n%s\n' "$ll"
-  printf '\nBiSheng 编译命令\n'
-  sed -n '/^\[DEBUG\] cmd_list: .*bishengir-compile/s/^\[DEBUG\] cmd_list: //p' "$llvm_run/replay.log"
-  exit "$status"
-)
+bash scripts/repro/layernorm_mask_bisheng/run_with_llvm.sh
 ~~~
 
-基线复现精度超差时会返回 `1`。只要已生成 `output_code_0.py` 和 `outputs.pth`，命令就会继续重放。
+脚本会在新的临时目录生成基线，然后重放四种 mask 配置，在 `replay.log` 中记录第二次归约的打印结果。
+默认使用 seed 0 生成的输入。使用原始数据或指定逻辑设备时，传入 `--data` 和 `--device`。
+
+~~~bash
+bash scripts/repro/layernorm_mask_bisheng/run_with_llvm.sh --data /path/to/data.pth --device npu:0
+~~~
+
+从其他工作目录执行时，使用脚本的绝对路径。`--data` 的相对路径以启动脚本时的工作目录为准。
+基线复现精度超差时会返回 `1`。只要已生成 `output_code_0.py` 和 `outputs.pth`，脚本就会继续重放。
 终端会列出 `kernel.ll` 的绝对路径和完整的 BiSheng 编译命令。每条命令里的 `--save-temps` 指向对应 `kernel.ll` 的目录。
 LLVM IR 保存在本次 `layernorm-llvm.*` 目录下的 `dump/<hash>/bishengir-*/kernel.ll`。
