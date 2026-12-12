@@ -19,6 +19,18 @@ title: 问题定位日志
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>
   <span class="tl-badge">Welford</span>
+  <span class="tl-badge">NPU</span>
+</div>
+
+### [A5 上 Welford 融合 LayerNorm 的跨行块读取](codegen/welford-periodic-load-a5.html)
+
+用生成的 DSL 和 profiler 数据定位跨物理行读取的回退，验证整周期块读在相同输入下的性能和 codegen 适用条件。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Welford</span>
   <span class="tl-badge">NPU / GPU</span>
 </div>
 

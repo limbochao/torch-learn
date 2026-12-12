@@ -11,6 +11,8 @@
 
 已归档脚本：
 
+- 保留原输入布局，对照 eager 和两份 Welford codegen 的 profiler device 耗时。
+  [welford_periodic_load_a5/](welford_periodic_load_a5/README.md)
 - [layernorm_mask_bisheng/](layernorm_mask_bisheng/README.md)：LayerNorm eager 与 `torch.compile` 精度对比、固定分块的 mask 重放和 Bisheng UB 错地址校验。
 - [cicd/dinov2_cuda_20261027/](cicd/dinov2_cuda_20261027/README.md)：DINOv2 CUDA 训练精度对照，复用 NPU 基线 runner，提供 5/50 轮 benchmark 与 FP32 逐轮误差收集；[下载测试包](cicd/dinov2_cuda_20261027.tar.gz)。尚未在 CUDA 上实测。
 - [cicd/dinov2_simt_reduction_20261026/](cicd/dinov2_simt_reduction_20261026/README.md)：DINOv2 最终 LayerNorm 参数梯度的原始完整 kernel、简化归约和固定配置对照；原 32×64 SIMT 配置漏算贡献。
