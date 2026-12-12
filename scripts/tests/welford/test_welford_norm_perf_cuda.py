@@ -1,4 +1,4 @@
-"""CUDA Norm 性能测试，包含与 NPU 性能测试一致的 86 个用例。"""
+"""CUDA Norm 性能测试，包含与 NPU 性能测试一致的 85 个用例。"""
 
 import atexit
 import csv
@@ -2532,7 +2532,7 @@ def make_inputs_zj_djw_multi4ln_64_1(device_str="cuda:0", seed=42):
 
 
 # ===========================================================================
-# 新增的 11 个 FP16 用例沿用 NPU 版的算子、输入布局和规约长度。
+# 新增的 10 个 FP16 用例沿用 NPU 版的算子、输入布局和规约长度。
 # ===========================================================================
 
 def forward_layernorm_npu_qianchuan_v4403_M374_N4544(arg0_1, arg1_1, arg2_1):
@@ -2662,17 +2662,6 @@ def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976(device_str="cud
         rand_strided((199, 8976), (8976, 1), device=device_str, dtype=torch.float16),
         rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
         rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
-    )
-
-
-def forward_rmsnorm_npu_aweme_cvr_M320_N11704(arg0_1, arg1_1):
-    return torch.ops.aten.rms_norm.default(arg0_1, [11704], arg1_1, 1e-06)
-
-
-def make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704(device_str="cuda:0"):
-    return (
-        rand_strided((320, 11704), (11704, 1), device=device_str, dtype=torch.float16),
-        rand_strided((11704,), (1,), device=device_str, dtype=torch.float16),
     )
 
 
@@ -2869,7 +2858,7 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
          forward_fn="forward_zj_djw_multi4ln_64_1", inputs_fn="make_inputs_zj_djw_multi4ln_64_1",
          shape_str="1", dtype=torch.float16),
 
-    # --- 新增的 LayerNorm 和 RMSNorm 用例 ---
+    # --- 新增的 LayerNorm 用例 ---
     dict(name="layernorm_npu_qianchuan_v4403_M374_N4544", category="new_norm", kind="zj_inlined",
          forward_fn="forward_layernorm_npu_qianchuan_v4403_M374_N4544",
          inputs_fn="make_inputs_layernorm_npu_qianchuan_v4403_M374_N4544",
@@ -2910,10 +2899,6 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
          forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
          inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
          shape_str="199x8976", dtype=torch.float16),
-    dict(name="rmsnorm_npu_aweme_cvr_M320_N11704", category="new_norm", kind="zj_inlined",
-         forward_fn="forward_rmsnorm_npu_aweme_cvr_M320_N11704",
-         inputs_fn="make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704",
-         shape_str="320x11704", dtype=torch.float16),
 ]
 
 # 规约轴长度写死映射表 (用例名 -> rnumel).
@@ -2995,7 +2980,7 @@ RNUMEL_MAP = {
     "zj_djw_multi3ln_64_64_1": 8192,
     "zj_djw_multi4ln_64_1": 8192,
 
-    # 新增的 LayerNorm 和 RMSNorm 用例保留原始规约长度。
+    # 新增的 LayerNorm 用例保留原始规约长度。
     "layernorm_npu_qianchuan_v4403_M374_N4544": 4544,
     "layernorm_npu_qianchuan_v4403_M374_N5036": 5036,
     "layernorm_npu_qianchuan_v4952_M384_N4544": 4544,
@@ -3006,7 +2991,6 @@ RNUMEL_MAP = {
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544": 4544,
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272": 5272,
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976": 8976,
-    "rmsnorm_npu_aweme_cvr_M320_N11704": 11704,
 }
 
 

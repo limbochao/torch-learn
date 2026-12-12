@@ -1,7 +1,7 @@
 # 大规约 Norm 性能用例
 
-最终版 NPU 和 CUDA 性能脚本各有 86 个 forward 用例，包括 10 个固定 FP32 场景、65 个规约宽度为
-8192 的集成用例，以及 11 个保留原始规约宽度的用例（10 个 LayerNorm 和 1 个 RMSNorm）。
+NPU 和 CUDA 性能脚本各有 85 个 forward 用例，包括 10 个固定 FP32 场景、65 个规约宽度为
+8192 的集成用例，以及 10 个保留原始规约宽度的 LayerNorm 用例。
 固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
 
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
@@ -11,15 +11,15 @@
 [Welford 全量复测](../../../docs/issue-logs/codegen/welford-norm-matrix-performance.md)
 记录此前测试尺寸下的 A5 与 RTX 4090 对照。
 [PR50830 通用优化与 A5 全量实测](../../../docs/notes/compiler/debugging/welford-pr50830-generic-a5-20261208.md)
-记录最终 NPU 套件 86 项的基线与优化对照、提交归因及超阈值用例的定向复测。
+记录此前 86 项 NPU 用例的基线与优化对照、提交归因及超阈值用例的定向复测。
 
 | 文件 | 用途 |
 | --- | --- |
 | `test_welford_norm_matrix.py` | CUDA 和 NPU 共用的 Norm 精度矩阵，对比 Inductor 与 eager |
 | `test_welford_norm_perf.py` | 原始 NPU 测试，包含 12 个固定场景和其他参数化场景 |
 | `test_welford_norm_ori.py` | 75 项 NPU 性能基线，供五类用例的对照脚本使用 |
-| `test_welford_norm_perf_npu.py` | 最终版 NPU 性能用例，86 项，支持 Welford 开关对照 |
-| `test_welford_norm_perf_cuda.py` | 最终版 CUDA 性能用例，独立运行相同的 86 项 |
+| `test_welford_norm_perf_npu.py` | NPU 性能用例，85 项，支持 Welford 开关对照 |
+| `test_welford_norm_perf_cuda.py` | CUDA 性能用例，独立运行相同的 85 项 |
 | `run_welford_norm_audit.py` | 单独执行一个原始 NPU 用例，保留计时字段、生成代码和输出校验结果 |
 | `run_welford_generic_study.py` | 使用独立 compiler overlay 对照五类原始用例，交替采集 eager/compiled |
 
@@ -45,7 +45,7 @@ CUDA 使用上游 Inductor 的归约策略。配置检查 `TC_ENV_001` 仅在 NP
 ## CUDA
 
 需要 CUDA 版 PyTorch、Triton、pytest 和可用的 CUDA profiler。选择空闲 GPU 后，在仓库根目录执行以下命令。
-测试在仓库旁的临时目录运行 86 项。
+测试在仓库旁的临时目录运行 85 项。
 
 ```bash
 (
@@ -74,7 +74,7 @@ export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_SPLIT_REDUCTIONS=1
 python -m pytest -q -s "$test_file"
 ```
 
-默认执行全部 86 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。
+默认执行全部 85 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。
 开启组采集 eager 和 Inductor，若 Inductor 耗时比同轮 eager 高出 5% 以上，用例记为失败并照常写入汇总。
 关闭组只采集 Inductor。每次 forward 的设备耗时为 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10。
 NPU 的 `result_*/` 默认只保留 `perf_summary.csv` 以及各次采集的 `op_statistic.csv` 和 `kernel_details.csv`。

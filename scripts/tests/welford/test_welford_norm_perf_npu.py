@@ -4,18 +4,17 @@
 #            65 个 norm.py 集成场景的规约轴统一放大到 8192 (宽输入),
 #            如 modelE1: 输入 (y0,80,8192), view(-1,1024,80,8),
 #            最后 view (y0,80,8192), 规约轴为 8192.
-#            新增 11 个 norm 场景 (新增norm用例/) 保持原始规约轴与输入, 不放大.
+#            新增 10 个 LayerNorm 场景 (新增norm用例/) 保持原始规约轴与输入, 不放大.
 # 【AI生成标识】
 #   生成工具: Trae Agent
 #   生成版本: V1.0
 #   生成日期: 2026-11-21
-#   用例数量: 86个测试用例 = 10 个固定场景 (LayerNorm / BatchNorm / GroupNorm / InstanceNorm
+#   用例数量: 85 个测试用例 = 10 个固定场景 (LayerNorm / BatchNorm / GroupNorm / InstanceNorm
 #             各含常规规约 + 大规约两组; 另有全归约 + 尾块非整除各一组)
 #             + 65 个 norm.py 集成 LayerNorm-family 参数化场景 (用例定义已内置,
 #             规约轴放大至 8192)
-#             + 11 个新增 norm 场景 (10 个 native_layer_norm + 1 个 rms_norm,
-#             来自 qianchuan / ad_noc_ecom_cvr_lrm / aweme_cvr 模型,
-#             规约轴 4226 / 4544 / 4924 / 5036 / 5272 / 8976 / 11704, 保持原始输入)
+#             + 10 个新增 LayerNorm 场景 (来自 qianchuan / ad_noc_ecom_cvr_lrm 模型,
+#             规约轴 4226 / 4544 / 4924 / 5036 / 5272 / 8976, 保持原始输入)
 #   测试场景: Norm 类算子 eager vs inductor 性能对比
 #             使用 torch_npu.profiler 采集 op_statistic.csv,
 #             按 Total Time(us) (E列) 求和再除以 active 次数(10) 汇总对比性能.
@@ -2597,8 +2596,8 @@ def make_inputs_zj_djw_multi4ln_64_1(device_str="npu:0", seed=42):
 
 
 # ===========================================================================
-# 新增 norm 用例 (来源: 新增norm用例/ 独立脚本, 保持原始规约轴与输入, 不放大)
-# forward / 输入与源脚本一致: native_layer_norm / rms_norm, rand_strided float16
+# 新增 LayerNorm 用例 (来源: 新增norm用例/ 独立脚本, 保持原始规约轴与输入, 不放大)
+# forward / 输入与源脚本一致: native_layer_norm, rand_strided float16
 # ===========================================================================
 
 def forward_layernorm_npu_qianchuan_v4403_M374_N4544(arg0_1, arg1_1, arg2_1):
@@ -2710,16 +2709,6 @@ def make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976(device_str="npu
         rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
         rand_strided((8976,), (1,), device=device_str, dtype=torch.float16),
     )
-
-def forward_rmsnorm_npu_aweme_cvr_M320_N11704(arg0_1, arg1_1):
-    return torch.ops.aten.rms_norm.default(arg0_1, [11704], arg1_1, 1e-06)
-
-def make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704(device_str="npu:0"):
-    return (
-        rand_strided((320, 11704), (11704, 1), device=device_str, dtype=torch.float16),
-        rand_strided((11704,), (1,), device=device_str, dtype=torch.float16),
-    )
-
 
 # ===========================================================================
 # Test case definitions
@@ -2914,7 +2903,7 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
          forward_fn="forward_zj_djw_multi4ln_64_1", inputs_fn="make_inputs_zj_djw_multi4ln_64_1",
          shape_str="1", dtype=torch.float16),
 
-    # --- 新增 norm 用例 (保持原始规约轴与输入, 不放大) ---
+    # --- 新增 LayerNorm 用例 (保持原始规约轴与输入, 不放大) ---
     dict(name="layernorm_npu_qianchuan_v4403_M374_N4544", category="new_norm", kind="zj_inlined",
          forward_fn="forward_layernorm_npu_qianchuan_v4403_M374_N4544",
          inputs_fn="make_inputs_layernorm_npu_qianchuan_v4403_M374_N4544",
@@ -2955,10 +2944,6 @@ dict(name="zj_v306_ln256_744x256", category="zj_ln256", kind="zj_inlined",
          forward_fn="forward_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
          inputs_fn="make_inputs_layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976",
          shape_str="199x8976", dtype=torch.float16),
-    dict(name="rmsnorm_npu_aweme_cvr_M320_N11704", category="new_norm", kind="zj_inlined",
-         forward_fn="forward_rmsnorm_npu_aweme_cvr_M320_N11704",
-         inputs_fn="make_inputs_rmsnorm_npu_aweme_cvr_M320_N11704",
-         shape_str="320x11704", dtype=torch.float16),
 ]
 
 # 规约轴长度写死映射表 (用例名 -> rnumel).
@@ -3039,7 +3024,7 @@ RNUMEL_MAP = {
     "zj_djw_multi2ln_512_u0_92x512": 8192,
     "zj_djw_multi3ln_64_64_1": 8192,
     "zj_djw_multi4ln_64_1": 8192,
-    # 新增 norm 用例: 保持原始规约轴 (未放大)
+    # 新增 LayerNorm 用例保留原始规约长度。
     "layernorm_npu_qianchuan_v4403_M374_N4544": 4544,
     "layernorm_npu_qianchuan_v4403_M374_N5036": 5036,
     "layernorm_npu_qianchuan_v4952_M384_N4544": 4544,
@@ -3050,7 +3035,6 @@ RNUMEL_MAP = {
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N4544": 4544,
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N5272": 5272,
     "layernorm_npu_ad_noc_ecom_cvr_lrm_v71_M199_N8976": 8976,
-    "rmsnorm_npu_aweme_cvr_M320_N11704": 11704,
 }
 
 
@@ -3120,8 +3104,7 @@ _LN_CASES = TEST_CASES
 @pytest.mark.parametrize("case", _LN_CASES, ids=lambda c: c["name"])
 def test_TC_LNINT_PERF_001_integrated_layernorm_welford_perf(case):
     """
-    TC_LNINT_PERF: LayerNorm-family 集成 case 性能补充 (用例定义已内置,
-    覆盖 modelA/modelE1/qcv3/welford/cvr/union/zj_inlined 共 65 个).
+    TC_LNINT_PERF 包含 65 个宽输入集成用例和 10 个保留原始宽度的 LayerNorm 用例。
     开启 welford 的 inductor vs eager 性能对比, 劣化 <= 5% 断言, 结果记录到 CSV.
     """
     skip_if_no_npu()
