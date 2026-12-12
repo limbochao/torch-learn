@@ -1,52 +1,69 @@
-# A5 Welford 跨行块读复现
+# A5 上复现 v2.10.0 的 Welford 跨行块读取
 
-`eager_forward.py` 还原从重排、残差相加到 LayerNorm 的 ATen 子图，固定 seed 生成 FP16 输入。
-`profile_welford.py` 对比 eager、基线生成物和当前 Inductor 生成物，并检查输出精度及输入的值和布局。
-[问题分析和实测数据](../../../docs/issue-logs/codegen/welford-periodic-load-a5.md)
+`eager_forward.py` 提供固定输入和 ATen 子图。`profile_welford.py` 在同一进程中对照 eager、上游生成的
+融合核和当前分支生成的融合核，校验输入、输出并汇总设备耗时。[问题分析与结果](../../../docs/issue-logs/codegen/welford-periodic-load-a5.md)
 
-## 环境
+## 准备环境
 
-在 A5 容器中加载 CANN 环境并选择一张空闲卡。实测使用 Python 3.11、CANN `9.3.0-beta.1`、PyTorch
-`2.16.0.dev20261102+cpu`、torch_npu `2.16.0.dev20261211`（wheel 提交 `21fd878d18`）和 Triton Ascend
-`3.6.0+dev20261210182109`。torch_npu 与 Triton Ascend wheel 使用仓库的 daily 下载工具获取。
-[下载工具用法](../../tools/README.md)
+在 A5 容器的实验目录加载 CANN `9.3.0-beta.1`，使用已安装 PyTorch `2.10.0+cpu` 及依赖的 Python 3.11。
+用 `npu-smi info` 确认设备空闲。将 `selected_card` 设为物理卡号，`learn` 设为 torch-learn 绝对路径，
+`repo` 设为包含优化提交 `dd82813082` 的 pytorch_new 仓库绝对路径。对应的远端分支为
+`luqichao/pytorch_new` 的 `perf/inductor-welford-block-load-v2.10.0`。
 
-基线与优化环境使用相同的 wheel。分别让 `torch_npu._inductor` 加载基线
-`7385c4c9e56e8ce11296d7073fc41f9e94ca913f` 和优化提交
-`7dbdfbd1febd11f612fb73a4b02a1d8f61dd7111` 的 Python 源码。
-将 `baseline_python` 和 `optimized_python` 设为对应环境的 Python 绝对路径，`repro_dir` 设为本复现目录的
-绝对路径，`selected_card` 设为本轮选择的物理卡号。在容器内的实验工作目录运行命令。
-
-## 运行
+以下命令锁定实测构建。获取新版本可将两处 `--build` 改为 `latest`，更新基线时需重新核对源码提交。
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES="$selected_card" ASCEND_DEVICE_ID=0 DEVICE_ID=0
-export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_ENABLE_WELFORD=1
-export TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING=1
-export TORCHINDUCTOR_COMPILE_THREADS=1 OMP_NUM_THREADS=1
+set -e
+repro_dir="$learn/scripts/repro/welford_periodic_load_a5"
 run_dir=$(mktemp -d "$PWD/welford-a5.XXXXXXXX")
-mkdir "$run_dir/baseline" "$run_dir/optimized"
-
-(
-    cd "$run_dir/baseline" || exit
-    export TORCHINDUCTOR_CACHE_DIR="$PWD/inductor-cache" TRITON_CACHE_DIR="$PWD/triton-cache"
-    VALIDATED_CODEGEN_REVISION=7385c4c9e5 "$baseline_python" "$repro_dir/profile_welford.py" --only-compile
-)
-(
-    cd "$run_dir/optimized" || exit
-    export TORCHINDUCTOR_CACHE_DIR="$PWD/inductor-cache" TRITON_CACHE_DIR="$PWD/triton-cache"
-    VALIDATED_CODEGEN_REVISION=7dbdfbd1fe "$optimized_python" "$repro_dir/profile_welford.py" \
-        --baseline-wrapper "$run_dir/baseline/generated_output_code.py" --iterations 32
-)
+cd "$run_dir"
+python3.11 -m venv --system-site-packages venv
+py="$run_dir/venv/bin/python"
+"$py" "$learn/scripts/tools/download_torch_npu_daily.py" v2.10.0 --build 20261212.3 \
+    --python-version 3.11 --arch x86_64 --output-dir wheels
+"$py" "$learn/scripts/tools/download_triton_ascend_daily.py" --source nightly --build 20261211 \
+    --python-version 3.11 --arch x86_64 --output-dir wheels
+"$py" -m pip install --ignore-installed --no-deps wheels/*.whl
+export ASCEND_RT_VISIBLE_DEVICES="${selected_card:?}" ASCEND_DEVICE_ID=0 DEVICE_ID=0
+export TORCHINDUCTOR_NPU_BACKEND=default TORCHINDUCTOR_ENABLE_WELFORD=1
+export TORCHINDUCTOR_ASCEND_WELFORD_TWO_PASS=1 TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1
+export TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING=1
+export TORCHINDUCTOR_COMPILE_THREADS=1 OMP_NUM_THREADS=1 PYTHONNOUSERSITE=1
+"$py" -c 'import torch_npu as n; assert n.version.git_version.startswith("d190e04094")'
 ```
 
-脚本在当前实验目录生成 `generated_output_code.py`、`kernel_details.csv` 和 `results.json`。
-启用 `--only-compile` 时只生成代码和精度结果。三路对照的 `results.json` 应记录
-`inputs_verified_unchanged: true` 和 `compiled_vs_baseline: 0.0`，每路 64 次 forward。
-优化后的 generated DSL 含 `WELFORD_BLOCK_LOAD` 和 `tl.reshape(tl.load(...))`。
-计时汇总取自 profiler 的 device `Duration(us)`，生成物保存在实验工作目录。
+## 采集
 
-复测默认模式时，在一个新的输出目录用优化环境运行相同脚本，参数改为
-`--mode default --iterations 32`，采集 eager 和优化后 `torch.compile` 两条路径。
+在同一个 Bash 会话执行。第一次用原始 wheel 生成基线。第二次只将优化提交的两个 Python 文件放入新建的
+虚拟环境，各轮使用独立编译缓存。基线 wrapper 没有周期元数据，加载它时不会增加块读候选。
 
-只运行提取出的 eager forward 时，可执行 `python "$repro_dir/eager_forward.py" --device cpu`。
+```bash
+profile_welford_run() (
+    mkdir "$run_dir/$1"
+    cd "$run_dir/$1"
+    shift
+    export TORCHINDUCTOR_CACHE_DIR="$PWD/inductor-cache" TRITON_CACHE_DIR="$PWD/triton-cache"
+    "$py" "$repro_dir/profile_welford.py" "$@"
+)
+
+export VALIDATED_CODEGEN_REVISION=d190e04094
+profile_welford_run baseline --only-compile
+export VALIDATED_CODEGEN_REVISION=dd82813082
+site="$run_dir/venv/lib/python3.11/site-packages"
+for file in torch_npu/_inductor/{codegen/triton,runtime/triton_heuristics}.py; do
+    git -C "$repo" show "$VALIDATED_CODEGEN_REVISION:$file" > "$run_dir/overlay.py"
+    cp "$run_dir/overlay.py" "$site/$file"
+    cmp "$run_dir/overlay.py" "$site/$file"
+done
+profile_welford_run optimized --baseline-wrapper "$run_dir/baseline/generated_output_code.py" --iterations 32
+profile_welford_run default --mode default --iterations 32
+```
+
+- `generated_output_code.py` 中的 `WELFORD_BLOCK_LOAD` 表明生成了两条读取路径。在
+  `inductor-cache` 下检查 `*.best_config` 的选择器和 `X1BLOCK_SUB`，确认实际选择。
+- `results.json` 记录版本、精度、输入校验及每次 forward 的设备耗时。三路对照应检查
+  `inputs_verified_unchanged` 和 `compiled_vs_baseline`。默认模式只比较 eager 和编译结果。
+- `kernel_details.csv` 来自 `torch_npu.profiler`。`--iterations 32` 对应每路正序与逆序各 32 次。
+  先排除分隔用的 `aclnnNeg`，再对一次 forward 内的 `Duration(us)` 求和，最后取 64 次的中位数。
+
+只检查子图和布局时，可单独运行 `python3 "$repro_dir/eager_forward.py" --device cpu`。
