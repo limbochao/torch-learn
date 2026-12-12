@@ -41,8 +41,12 @@ def eager_forward(values, residual, weight, bias):
 | `residual` | `[99, 58, 480]` | `[27840, 480, 1]` | FP16 | 0 |
 | `weight`、`bias` | 各 `[480]` | 各 `[1]` | FP16 | 0 |
 
-Eager 分别执行转置拷贝、加法和 LayerNorm。Inductor 把这三步融合成一个核，省去中间拷贝。
-此时 `in_ptr0` 仍指向原始 `values`。固定组号 `y0`，源行 `values[i, y0, :]` 内有 870 个连续元素，
+Eager 分别执行转置拷贝、加法和 LayerNorm。编译后 FX 仍包含 `aten.clone`，其唯一使用者是 reshape。
+PyTorch 2.10 的 `torch/_inductor/lowering.py` 把 clone 表达为逐点取值，沿用上一层的 `make_loader()`。
+reshape 接着把逻辑下标映射回该读取函数。本例在调度融合前的 IR 中已经按组合下标读取原输入。
+只有在显式物化 clone 时，调度器才得到一个独立的连续拷贝缓冲区。
+
+融合核的 `in_ptr0` 指向原始 `values`。固定组号 `y0`，源行 `values[i, y0, :]` 内有 870 个连续元素，
 相邻源行的起点相隔 `99 × 870 = 86,130` 个元素。逻辑行 `x1` 的第 `r2` 个元素对应以下地址偏移。
 
 ~~~python
@@ -345,6 +349,43 @@ def triton_per_fused_add_clone_native_layer_norm_pe_0(in_ptr0, in_ptr1, in_ptr2,
         %tmp0_26 = arith.remsi %tmp0_22, %cst_5 : tensor<16x1x480xi32> loc(#loc89)
 ~~~
 
+### 3.4 GPU 风格 fallback 与融合边界对照
+
+使用相同的 FP16 输入和 `fullgraph=True`。两种断融合实验分别在 clone 或 Add 的输出上调用
+`realize()`，将对应缓冲区加入 `no_fuse_buffer_names`，并从调度 IR 和完整 wrapper 核对两段任务。
+表内为 A5 物理卡 6 和 4 各自同轮每路 64 次 forward 的设备耗时中位数。
+
+| 路径 | 设备任务 | 卡 6 (µs) | 卡 4 (µs) |
+| --- | --- | ---: | ---: |
+| Eager | 拷贝、Add、LayerNormV4 | 20.5395 | 20.6235 |
+| 原全融合 | SIMD 跨行索引读和 Welford | 772.6560 | 773.0900 |
+| GPU 风格 fallback | 上游循环归约，Ascend SIMT_ONLY | 33.8295 | 33.8325 |
+| GPU 风格 fallback，强制常驻归约 | 上游常驻归约，Ascend SIMD/SIMT 混合 | 49.3580 | 49.3465 |
+| Add 前断融合 | 独立 permute/clone，保留 Add + Welford LayerNorm 融合 | 28.1150 | 27.7035 |
+| LayerNorm 前断融合，保留 Welford | permute/clone/reshape/Add 融合，独立 Welford LayerNorm | 26.7600 | 27.3800 |
+| 全融合 + 整周期块读 | 一个融合核 | 16.5730 | 16.5925 |
+| LayerNorm 前断融合，原生 LayerNormV4 | permute/clone/reshape/Add 融合，独立 LayerNormV4 | **14.7005** | **15.2475** |
+
+GPU 风格 fallback 触发 `NPUCombinedScheduling.codegen_node` 原有的 `NPUNoLinearTritonScheduling`
+分支。`NPUTritonKernel` 使用上游 `TritonKernel.load` 和 `TritonKernel.reduction`，设备编译和调优仍在 A5 上
+完成。默认选中 `XBLOCK=128`、`R0_BLOCK=16` 和 32 个 warp，归约与后处理都保留跨行的商余索引。
+强制常驻时选中 `XBLOCK=16`、`R0_BLOCK=512`，加载一次后在块内计算均值和方差，读取仍跨物理行。
+
+两种断融合都让 Welford 核读取连续的中间张量。卡 6 上，Add 前的独立拷贝为 4.5765 µs，后续融合核为
+23.5835 µs。LayerNorm 前的点算子核按长为 870 的源行读取，前缀耗时 5.4455 µs，独立 Welford
+LayerNorm 为 21.4005 µs。这两条 Welford 路径都复用了中间缓冲区，生成的 DSL 在归约和后处理间重新读入。
+
+原生 LayerNormV4 路径在同一张编译图里保留 `aten.native_layer_norm.default`，由 lowering 发出外部调用。
+卡 6 上前缀 Triton 核为 5.4105 µs，LayerNormV4 为 9.1400 µs。该路径在两张卡上比整周期块读
+少用 8.1%–11.3% 的设备时间，输出与 eager 逐元素相等。其余路径也通过第 6 节的数值校验。
+
+若要精确识别可尝试 LayerNormV4 的形态，可在 `native_layer_norm` 分解前定位它的 Add 输入，再回溯
+`view/reshape → contiguous clone → permute`。用静态 shape 和 stride 验证同组内完整 reshape，
+要求源行列步长为 1、物理行间步长大于源行宽 `P`、源行宽 `P` 不能被归约行宽 `R` 整除。
+在这个布局里，`P % R != 0` 表示源行边界落在某条归约行的内部。FX 原型命中本例和另一组跨行输入，
+排除了行边界对齐、物理行连续、普通 Add + LayerNorm、FP32 和均值也被消费的图。
+匹配能识别这种访问形态。LayerNormV4 的收益还取决于前缀和中间张量大小，目前的设备结论对应本例。
+
 ## 4. Codegen 如何控制影响范围
 
 ### 4.1 只在能够证明等价的读取上生成块读
@@ -390,8 +431,16 @@ UB 是向量核的片上缓冲区。实现按提升为 FP32 后的大小估算�
 | `True` | 读入 `[14, 432]`，再重排为 `[27, 1, 224]` |
 
 这是固定分块的对照实验。正常调优只增加一个块读候选，无需把每个分块都编译两遍。
-如果只针对一个输入，并且允许所有同周期分块都改用块读，单独判断行数也能实现地址变换。
-这里保留选择器，是为了让普通候选继续使用原来的读法，交给调优器比较。
+
+**同周期分块会出现在普通候选中。** 主用例的 68 个普通候选中恰好没有 29 行分块。
+换成源张量 `[6, 99, 512]`、归约形状 `[99, 8, 384]` 后，A5 实际生成了 4 行周期的 DSL。
+普通候选中有 10 个使用 `X1BLOCK_SUB=4`，其中 5 个启用双缓冲。另有一个单缓冲索引读候选，
+和新增块读候选的配置除 `WELFORD_BLOCK_LOAD` 外完全相同。只按 `X1BLOCK_SUB == 4` 选择，
+就会让这 10 个普通候选全走块读。
+
+当前方案复用一份 DSL，由编译期常量区分两种读法，并让每个输入检查自己的周期。
+若将两种读法各生成一份专门化 DSL，调优器也可以通过选择核函数来区分，这时函数签名可以省去该常量。
+当前常量由调优配置填充，设备代码在编译时已经选定分支。
 
 **同一核内的不同输入还要分别判断周期。** 另一组实测中，两个输入的周期分别为 27 行和 9 行。
 调优器使用最小周期生成 9 行块读候选。此时选择器为 `True`，第一个输入的 `9 == 27` 不成立，
