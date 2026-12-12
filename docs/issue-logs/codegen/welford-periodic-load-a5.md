@@ -103,23 +103,66 @@ q = i × R + r
 
 ## 3. 从 Triton DSL 到编译器中间表示
 
-### 3.1 同一处输入读取的前后对照
+### 3.1 优化前后的完整 Triton DSL
 
-以下两行分别摘自基线和优化分支实际生成的 `generated_output_code.py`。基线的 `tmp0` 按元素求商和余数。
+两段代码分别取自同轮 A5 主实验的 `generated_output_code.py`，完整保留传给
+`async_compile.triton` 的源码，包括导入、装饰器、核函数签名和函数体。逐行比较只有三行不同。
+
+| 位置 | 上游 `d190e04094` | 优化分支 `dd82813082` |
+| --- | --- | --- |
+| `inductor_meta` | 记录向量化轴 | 另加 `welford_load_period=29`，供调优器生成候选 |
+| 核函数签名 | 最后一个参数为 `X1BLOCK_SUB` | 追加编译期常量 `WELFORD_BLOCK_LOAD` |
+| `tmp0` 读取 `in_ptr0` | 按元素计算商和余数，带掩码读取 | 命中块读候选且分块为 29 行时读 `[16, 870]`，否则沿用索引读 |
+
+从 `tmp1` 的残差读取到最后的 `tl.store`，两版代码逐字相同，包括求均值、累加离均差平方、
+乘权重和加偏置。优化后源码里能看到两种读法，编译时只保留当前配置对应的那一种。
+
+#### 优化前的完整 DSL
+
+上游选中 `Y0BLOCK=2`、`Y0BLOCK_SUB=2`、`X1BLOCK_SUB=2`。每次循环读取两条逻辑行。
 
 ~~~python
+
+import triton
+import triton.language as tl
+
+from torch._inductor.runtime import triton_helpers, triton_heuristics
+from torch._inductor.runtime.triton_helpers import libdevice, math as tl_math
+from torch._inductor.runtime.hints import AutotuneHint, ReductionHint, TileHint, DeviceProperties
+
+import torch
+import torch_npu
+if not torch_npu.npu.is_initialized() and torch_npu.npu._is_in_bad_fork():
+    torch_npu.npu._initialized = True
+from torch_npu._inductor.runtime import triton_heuristics as triton_heuristics
+from torch_npu._inductor.runtime import triton_helpers
+from torch_npu._inductor.runtime.triton_helpers import libdevice, extension, math as tl_math
+
+@triton_heuristics.persistent_reduction(
+    size_hints={'y0': 99, 'x1': 58, 'r2': 480},
+    reduction_hint=ReductionHint.DEFAULT,
+    filename=__file__,
+    triton_meta={'signature': {'in_ptr0': '*fp16', 'in_ptr1': '*fp16', 'in_ptr2': '*fp16', 'in_ptr3': '*fp16', 'out_ptr2': '*fp16', 'y0_numel': 'i32', 'x1_numel': 'i32', 'r2_numel': 'i32', 'Y0BLOCK': 'i32'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=56, cc='Ascend950PR_9579', major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=None, warp_size=None), 'constants': {}, 'mix_mode': 'aiv'},
+    inductor_meta={'grid_type': 'GridNpu', 'autotune_hints': set(), 'kernel_name': 'triton_per_fused_add_clone_native_layer_norm_pe_0', 'mutated_arg_names': [], 'backend_hash': 'FA28DB8AB2C705C0DFFD1753E4314F1FDE4D8DD3CA784CD75B5ACA4758EE3468', 'split_axis': [0], 'tiling_axis': [0, 1, 2], 'no_loop_axis': [], 'axis_names': ['y0', 'x1', 'r2'], 'axis_static_values': (('y0', 99), ('x1', 58), ('r2', 480)), 'low_dims': {1, 2}, 'numof_reduction_axis': 1, 'split_axis_dtype': torch.float32, 'dual_reduction': False, 'npu_kernel_type': 'simd', 'traced_graph_hash': 'TRACED_GRAPH_HASH', 'traced_graph_dir': 'TRACED_GRAPH_DIR', 'are_deterministic_algorithms_enabled': False, 'inductor_ascend_linear_mode': 'linear', 'runtime_block_arg_names': ('Y0BLOCK',), 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'max_autotune': True, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'force_filter_reduction_configs': False, 'coordinate_descent_tuning': True, 'coordinate_descent_search_radius': 1, 'coordinate_descent_check_all_directions': False, 'vectorized_welford_axis': 1, 'group_enabled': False, 'group_template': None, 'group_workload': None, 'primary_group_axis': None, 'static_split_axes': (), 'secondary_runtime_symbolic_axes': (), 'group_features': ()}
+)
+@triton.jit
+def triton_per_fused_add_clone_native_layer_norm_pe_0(in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr2, y0_numel, x1_numel, r2_numel, Y0BLOCK, Y0BLOCK_SUB : tl.constexpr, X1BLOCK_SUB : tl.constexpr):
+    R2BLOCK_SUB: tl.constexpr = 480
+    y0_offset = tl.program_id(0) * Y0BLOCK
+    base_x1= tl.arange(0, X1BLOCK_SUB)
+    base_r2= tl.arange(0, R2BLOCK_SUB)
+    for y0 in range(y0_offset, min(y0_offset + Y0BLOCK, y0_numel)):
+        y0_mask = True
+        for x1_loop_offset in range(0, x1_numel, X1BLOCK_SUB):
+            x1 = x1_loop_offset + base_x1[:,None,None]
+            x1_mask = True
+            if 58 % X1BLOCK_SUB != 0:
+                x1_mask = x1 < 58
+            tmp5_acc_sum = tl.zeros([X1BLOCK_SUB, 1], tl.float32)
+            tmp5_acc_m2 = tl.zeros([X1BLOCK_SUB, 1], tl.float32)
+            r2 = base_r2[None,None,:]
+            r2_mask = r2 < r2_numel
             tmp0 = tl.load(in_ptr0 + (870*y0 + 86130*((r2 + 480*x1) // 870) + (((r2 + 480*x1) % 870))), x1_mask & y0_mask, other=0.0).to(tl.float32)
-~~~
-
-优化后，`WELFORD_BLOCK_LOAD` 与 `X1BLOCK_SUB` 都是编译期常量。只有选中整周期分块时才编译二维读取。
-
-~~~python
-            tmp0 = (tl.reshape(tl.load(in_ptr0 + (870*y0 + ((x1_loop_offset // 29) * 16 + tl.arange(0, 16))[:, None] * 86130 + tl.arange(0, 870)[None, :])), [29, 1, 480]) if WELFORD_BLOCK_LOAD and X1BLOCK_SUB == 29 else tl.load(in_ptr0 + (870*y0 + 86130*((r2 + 480*x1) // 870) + (((r2 + 480*x1) % 870))), x1_mask & y0_mask, other=0.0)).to(tl.float32)
-~~~
-
-两版的残差读取、FP32 累加和方差计算保持一致。这里采用两遍计算，先求均值，再对离均差的平方求和。
-
-~~~python
             tmp1 = tl.load(in_ptr1 + (r2 + 480*x1 + 27840*y0), x1_mask & y0_mask, other=0.0).to(tl.float32)
             tmp2 = tmp0 + tmp1
             tmp3 = tmp2.to(tl.float32)
@@ -128,6 +171,107 @@ q = i × R + r
             tmp6 = tmp5_acc_sum / 480.0
             tmp9 = tmp4 - tmp6
             tmp5_acc_m2 += tl.sum(tmp9 * tmp9, axis=1, keep_dims=True)
+            tmp7 = tmp5_acc_m2
+            tmp8 = tl.full([X1BLOCK_SUB, 1], 480.0, tl.float32)
+            tmp10 = tmp6.reshape([X1BLOCK_SUB, 1, 1])
+            tmp11 = tmp7.reshape([X1BLOCK_SUB, 1, 1])
+            tmp12 = tmp8.reshape([X1BLOCK_SUB, 1, 1])
+            r2 = base_r2[None,None,:]
+            r2_mask = r2 < r2_numel
+            tmp20 = tl.load(in_ptr2 + (r2), None).to(tl.float32)
+            tmp23 = tl.load(in_ptr3 + (r2), None).to(tl.float32)
+            tmp13 = tmp3 - tmp10
+            tmp14 = 480.0
+            tmp15 = (tmp11 / tmp14)
+            tmp16 = 1e-06
+            tmp17 = tmp15 + tmp16
+            tmp18 = libdevice.rsqrt(tmp17)
+            tmp19 = tmp13 * tmp18
+            tmp21 = tmp20.to(tl.float32)
+            tmp22 = tmp19 * tmp21
+            tmp24 = tmp23.to(tl.float32)
+            tmp25 = tmp22 + tmp24
+            tmp26 = tmp25.to(tl.float32)
+            tl.store(out_ptr2 + (r2 + 480*x1 + 27840*y0), tmp26, x1_mask & y0_mask)
+~~~
+
+#### 优化后的完整 DSL
+
+调优选中 `Y0BLOCK=2`、`Y0BLOCK_SUB=1`、`X1BLOCK_SUB=29` 和 `WELFORD_BLOCK_LOAD=True`。
+`tmp0` 一次读入 16 条源行，再用 `tl.reshape` 还原成 29 条逻辑行。
+
+~~~python
+
+import triton
+import triton.language as tl
+
+from torch._inductor.runtime import triton_helpers, triton_heuristics
+from torch._inductor.runtime.triton_helpers import libdevice, math as tl_math
+from torch._inductor.runtime.hints import AutotuneHint, ReductionHint, TileHint, DeviceProperties
+
+import torch
+import torch_npu
+if not torch_npu.npu.is_initialized() and torch_npu.npu._is_in_bad_fork():
+    torch_npu.npu._initialized = True
+from torch_npu._inductor.runtime import triton_heuristics as triton_heuristics
+from torch_npu._inductor.runtime import triton_helpers
+from torch_npu._inductor.runtime.triton_helpers import libdevice, extension, math as tl_math
+
+@triton_heuristics.persistent_reduction(
+    size_hints={'y0': 99, 'x1': 58, 'r2': 480},
+    reduction_hint=ReductionHint.DEFAULT,
+    filename=__file__,
+    triton_meta={'signature': {'in_ptr0': '*fp16', 'in_ptr1': '*fp16', 'in_ptr2': '*fp16', 'in_ptr3': '*fp16', 'out_ptr2': '*fp16', 'y0_numel': 'i32', 'x1_numel': 'i32', 'r2_numel': 'i32', 'Y0BLOCK': 'i32'}, 'device': DeviceProperties(type='npu', index=0, multi_processor_count=56, cc='Ascend950PR_9579', major=None, regs_per_multiprocessor=None, max_threads_per_multi_processor=None, max_threads_per_block=None, warp_size=None), 'constants': {}, 'mix_mode': 'aiv'},
+    inductor_meta={'grid_type': 'GridNpu', 'autotune_hints': set(), 'kernel_name': 'triton_per_fused_add_clone_native_layer_norm_pe_0', 'mutated_arg_names': [], 'backend_hash': 'FA28DB8AB2C705C0DFFD1753E4314F1FDE4D8DD3CA784CD75B5ACA4758EE3468', 'split_axis': [0], 'tiling_axis': [0, 1, 2], 'no_loop_axis': [], 'axis_names': ['y0', 'x1', 'r2'], 'axis_static_values': (('y0', 99), ('x1', 58), ('r2', 480)), 'low_dims': {1, 2}, 'numof_reduction_axis': 1, 'split_axis_dtype': torch.float32, 'dual_reduction': False, 'npu_kernel_type': 'simd', 'traced_graph_hash': 'TRACED_GRAPH_HASH', 'traced_graph_dir': 'TRACED_GRAPH_DIR', 'are_deterministic_algorithms_enabled': False, 'inductor_ascend_linear_mode': 'linear', 'runtime_block_arg_names': ('Y0BLOCK',), 'assert_indirect_indexing': True, 'autotune_local_cache': True, 'autotune_pointwise': True, 'autotune_remote_cache': None, 'force_disable_caches': False, 'dynamic_scale_rblock': True, 'max_autotune': True, 'max_autotune_pointwise': False, 'min_split_scan_rblock': 256, 'spill_threshold': 16, 'store_cubin': False, 'deterministic': False, 'force_filter_reduction_configs': False, 'coordinate_descent_tuning': True, 'coordinate_descent_search_radius': 1, 'coordinate_descent_check_all_directions': False, 'vectorized_welford_axis': 1, 'welford_load_period': 29, 'group_enabled': False, 'group_template': None, 'group_workload': None, 'primary_group_axis': None, 'static_split_axes': (), 'secondary_runtime_symbolic_axes': (), 'group_features': ()}
+)
+@triton.jit
+def triton_per_fused_add_clone_native_layer_norm_pe_0(in_ptr0, in_ptr1, in_ptr2, in_ptr3, out_ptr2, y0_numel, x1_numel, r2_numel, Y0BLOCK, Y0BLOCK_SUB : tl.constexpr, X1BLOCK_SUB : tl.constexpr, WELFORD_BLOCK_LOAD : tl.constexpr):
+    R2BLOCK_SUB: tl.constexpr = 480
+    y0_offset = tl.program_id(0) * Y0BLOCK
+    base_x1= tl.arange(0, X1BLOCK_SUB)
+    base_r2= tl.arange(0, R2BLOCK_SUB)
+    for y0 in range(y0_offset, min(y0_offset + Y0BLOCK, y0_numel)):
+        y0_mask = True
+        for x1_loop_offset in range(0, x1_numel, X1BLOCK_SUB):
+            x1 = x1_loop_offset + base_x1[:,None,None]
+            x1_mask = True
+            if 58 % X1BLOCK_SUB != 0:
+                x1_mask = x1 < 58
+            tmp5_acc_sum = tl.zeros([X1BLOCK_SUB, 1], tl.float32)
+            tmp5_acc_m2 = tl.zeros([X1BLOCK_SUB, 1], tl.float32)
+            r2 = base_r2[None,None,:]
+            r2_mask = r2 < r2_numel
+            tmp0 = (tl.reshape(tl.load(in_ptr0 + (870*y0 + ((x1_loop_offset // 29) * 16 + tl.arange(0, 16))[:, None] * 86130 + tl.arange(0, 870)[None, :])), [29, 1, 480]) if WELFORD_BLOCK_LOAD and X1BLOCK_SUB == 29 else tl.load(in_ptr0 + (870*y0 + 86130*((r2 + 480*x1) // 870) + (((r2 + 480*x1) % 870))), x1_mask & y0_mask, other=0.0)).to(tl.float32)
+            tmp1 = tl.load(in_ptr1 + (r2 + 480*x1 + 27840*y0), x1_mask & y0_mask, other=0.0).to(tl.float32)
+            tmp2 = tmp0 + tmp1
+            tmp3 = tmp2.to(tl.float32)
+            tmp4 = tl.reshape(tmp3, [X1BLOCK_SUB, R2BLOCK_SUB])
+            tmp5_acc_sum += tl.sum(tmp4, axis=1, keep_dims=True)
+            tmp6 = tmp5_acc_sum / 480.0
+            tmp9 = tmp4 - tmp6
+            tmp5_acc_m2 += tl.sum(tmp9 * tmp9, axis=1, keep_dims=True)
+            tmp7 = tmp5_acc_m2
+            tmp8 = tl.full([X1BLOCK_SUB, 1], 480.0, tl.float32)
+            tmp10 = tmp6.reshape([X1BLOCK_SUB, 1, 1])
+            tmp11 = tmp7.reshape([X1BLOCK_SUB, 1, 1])
+            tmp12 = tmp8.reshape([X1BLOCK_SUB, 1, 1])
+            r2 = base_r2[None,None,:]
+            r2_mask = r2 < r2_numel
+            tmp20 = tl.load(in_ptr2 + (r2), None).to(tl.float32)
+            tmp23 = tl.load(in_ptr3 + (r2), None).to(tl.float32)
+            tmp13 = tmp3 - tmp10
+            tmp14 = 480.0
+            tmp15 = (tmp11 / tmp14)
+            tmp16 = 1e-06
+            tmp17 = tmp15 + tmp16
+            tmp18 = libdevice.rsqrt(tmp17)
+            tmp19 = tmp13 * tmp18
+            tmp21 = tmp20.to(tl.float32)
+            tmp22 = tmp19 * tmp21
+            tmp24 = tmp23.to(tl.float32)
+            tmp25 = tmp22 + tmp24
+            tmp26 = tmp25.to(tl.float32)
+            tl.store(out_ptr2 + (r2 + 480*x1 + 27840*y0), tmp26, x1_mask & y0_mask)
 ~~~
 
 ### 3.2 实际选中的分块如何执行
@@ -222,19 +366,53 @@ UB 是向量核的片上缓冲区。实现按提升为 FP32 后的大小估算�
 本例 `29 × 480 × 4 = 55,680` 字节，低于 A5 的四分之一 UB 预算 `65,536` 字节。
 这是候选筛选条件。其他输入、临时量和缓冲方式仍会影响整核能否编译。
 
-### 4.2 调优时只增加一个候选
+### 4.2 为什么增加 `WELFORD_BLOCK_LOAD`
+
+**分块大小决定每次处理几行，读取方式决定如何把这些行取进来。** 两者需要能独立选择。
+`WELFORD_BLOCK_LOAD` 是调优器为命中的核填写的 `tl.constexpr`，调用者无需设置新的环境变量
+或 `torch.compile` 选项。未命中的核保持原来的签名。
+
+以第 3 节的 `tmp0` 为例，编译器判断 `WELFORD_BLOCK_LOAD and X1BLOCK_SUB == 29`。
+两个条件分别解决不同的问题。
+
+| 条件 | 只保留这个条件会怎样 |
+| --- | --- |
+| `X1BLOCK_SUB == 29` | 任何恰好分成 29 行的候选都会改用块读，无法在相同分块下保留索引读作对照。 |
+| `WELFORD_BLOCK_LOAD` | 同一个核里可能有多个输入，各自周期不同。只看核级标志会把不匹配的输入也切到块读。 |
+
+**相同分块可以有两种读法。** 在 A5 的 FP16 对照中，源行宽 432，归约宽 224，周期为 27 行。
+我们固定 `Y0BLOCK=2`、`Y0BLOCK_SUB=1`、`X1BLOCK_SUB=27`、`R2BLOCK_SUB=224` 和单缓冲，
+仅切换这个编译期常量。两次运行记录的分块完全相同，输出逐元素相等。
+
+| `WELFORD_BLOCK_LOAD` | 此次编译保留的读取 |
+| --- | --- |
+| `False` | 对 27 条逻辑行逐元素计算原始索引 |
+| `True` | 读入 `[14, 432]`，再重排为 `[27, 1, 224]` |
+
+这是固定分块的对照实验。正常调优只增加一个块读候选，无需把每个分块都编译两遍。
+如果只针对一个输入，并且允许所有同周期分块都改用块读，单独判断行数也能实现地址变换。
+这里保留选择器，是为了让普通候选继续使用原来的读法，交给调优器比较。
+
+**同一核内的不同输入还要分别判断周期。** 另一组实测中，两个输入的周期分别为 27 行和 9 行。
+调优器使用最小周期生成 9 行块读候选。此时选择器为 `True`，第一个输入的 `9 == 27` 不成立，
+仍按索引读 9 行。第二个输入的 `9 == 9` 成立，读取 `[7, 288]` 并重排为 `[9, 1, 224]`。
+这样两路相加时具有相同的逻辑形状。
+
+### 4.3 调优器如何生成和区分候选
 
 `torch_npu/_inductor/runtime/triton_heuristics.py` 的 `_triton_config_npu_index_legacy`
-读取 `welford_load_period`。只有至少一个 load 命中时，核签名才增加 `WELFORD_BLOCK_LOAD`，
-调优配置才需要提供这个编译期常量。
+读取 `welford_load_period`。只有存在完整周期的合格读取时，才执行以下配置逻辑。
 
-- 为所有**普通候选**显式设置 `WELFORD_BLOCK_LOAD=False`。`filter_launcher_def_args` 依据候选键
-  过滤编译期常量，解释执行也从 `cfg.kwargs` 取参。显式赋值能避免旧版启动器把选择器当作运行时参数。
-- 为新增的**块读候选**设置 `WELFORD_BLOCK_LOAD=True` 和 `multibuffer=False`，使用单缓冲。
+- 普通候选全部显式设置 `WELFORD_BLOCK_LOAD=False`。旧版启动器的 `filter_launcher_def_args`
+  按候选配置中的键过滤编译期参数，解释执行也直接读取 `cfg.kwargs`。若省略这个键，
+  旧版启动器会把它当成运行时参数，解释执行则缺少该参数的值。
+- 新增候选设置 `WELFORD_BLOCK_LOAD=True` 和 `multibuffer=False`，使用单缓冲。
   目标机有 56 个向量核，故 `Y0BLOCK=ceil(99/56)=2`，`Y0BLOCK_SUB=1`，
-  `X1BLOCK_SUB=29`，`R2BLOCK_SUB=480`。选择器与分块大小共同决定每个 load 编译哪条路径。
-- 同一核中有多个周期时，取**最小周期**，只加一个候选。两个输入分别需要 27 行和 9 行时，
-  运行 9 行块读候选，前者保留索引读，后者执行块读。
+  `X1BLOCK_SUB=29`，`R2BLOCK_SUB=480`。
+
+`build_candidate_plan` 将运行时分块参数与编译配置分开。本例 `runtime_block_arg_names`
+只包含 `Y0BLOCK`，选择器仍参与编译配置的去重。即使其他参数全部相同，`True` 与 `False`
+也会生成两个不同的编译版本。编译器在生成设备代码时就已选定读法，设备执行时无需判断这个开关。
 
 主实验的候选从 **68 个增至 69 个**。去掉选择器后，68 个普通候选的参数和顺序与基线一致。
 用实际核元数据重建的两套候选哈希均与各自 `.best_config` 的 `configs_hash` 一致。
