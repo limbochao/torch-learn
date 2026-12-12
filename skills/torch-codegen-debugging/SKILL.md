@@ -1,6 +1,10 @@
 ---
 name: torch-codegen-debugging
-description: Use this skill for PyTorch/torch_npu/Inductor codegen failures, wrong generated kernels, DSL/Triton lowering bugs, scheduler or tiling issues, compile-time crashes, or accuracy failures that appear only after torch.compile. 适用于 torch.compile 后的 codegen、scheduler、tiling、kernel type、generated DSL、精度异常定位。
+description: >-
+  Use this skill for PyTorch/torch_npu/Inductor codegen failures, wrong generated kernels, DSL/Triton lowering bugs,
+  scheduler or tiling issues, compile-time crashes, accuracy failures, or performance regressions after torch.compile.
+  适用于 torch.compile 后的 codegen、scheduler、tiling、kernel type、generated DSL、精度和性能回退定位，
+  以及用 Triton 解释器确认单 kernel 精度。
 ---
 
 # Torch Codegen Debugging
@@ -180,6 +184,41 @@ hypothesis 应进入 issue log，而不是固化为通用规则。
 
 直接改 DSL 只用于验证语义，不是最终修复。验证通过后，再把结论映射回 codegen 的 axis analysis、layout transform、loop emission 或 scheduler metadata。
 
+#### 用 profiler 计量 device 耗时
+
+性能计时统一使用 profiler 导出的 device 耗时。禁止使用 CUDA/NPU Event 做性能计时。Host wall time 和 CPU operator 耗时可辅助定位下发问题。
+
+- NPU 用 `torch_npu.profiler`，读取 `kernel_details.csv` 中的 `Duration(us)`。CUDA 用 `torch.profiler` 的 CUDA kernel duration。
+- 对比同一完整 forward 时，按迭代归属汇总本次 forward 的全部 device task，涵盖 eager 中实际运行的拷贝和其他算子。
+  使用 NPU `op_statistic.csv` 汇总时，用 `Total Time(us)` 除以实际采集的 forward 次数，与 kernel 明细的计数和总耗时核对。
+  存在多 stream 并行时，分别报告任务耗时之和与设备时间线上的执行跨度。
+- 对照使用同样的输入、设备和采样口径。预热完成后采集，过滤 marker 和无关任务，记录 profiler 产物路径、有效样本数及采用的统计量。
+
+#### 用 Triton 解释器确认 kernel 精度
+
+需要核对单个 Triton kernel 的精度时，可以在 CPU 上解释执行生成的 DSL，检查计算和访问语义。
+
+1. 从生成产物提取完整的 `@triton.jit` kernel 及其依赖，编写独立的 `replay_kernel.py`，绕过 Inductor 的
+   `async_compile` 和 autotune wrapper。
+   固定待验证 launch 的 grid、runtime block args 和 `tl.constexpr` 参数。重放故障时使用原来的 launch 参数。
+2. 用对照实验的同一组输入重建 CPU buffer，核对值、dtype、shape、stride、storage offset 和 alias 关系。
+   每个变体从相同的 buffer 初始状态开始。检查尾块 mask 时，可预填输出并验证预期写回范围外的值。
+3. 在新进程启动时设置 `TRITON_INTERPRET=1`，在脚本中用 `kernel[grid](...)` 传入捕获的参数直接执行。
+   可检查 kernel 对象是否为 `triton.runtime.interpreter.InterpretedFunction`，确认进入了解释器路径。
+
+   ```bash
+   TRITON_INTERPRET=1 python replay_kernel.py
+   ```
+
+4. 以同一输入的 eager 输出为共同基准，用任务要求的 `atol` / `rtol` 逐个比较解释器和真机编译的输出。
+   记录 Triton 版本、launch 配置、各输出的最大绝对误差和首个超限索引。比较 mask 等 DSL 变体时，只改变待验证的逻辑。
+
+解释器输出超出容差时，先核对参数映射和出错位置的索引、mask 或归约。解释器通过但真机失败时，在真机上用同一 DSL 和配置
+直接重放，结合 launch 参数和各阶段 IR 定位首处分歧，再依据该阶段的证据归因。目标设备上的编译、并行执行和实际访存由真机验证。
+遇到当前解释器版本不支持的 dtype、算子或访存模式时，记录覆盖限制。 [Triton 解释器文档][triton-interpreter]
+
+[triton-interpreter]: https://triton-lang.org/main/programming-guide/chapter-3/debugging.html#using-the-interpreter
+
 ### 6. 对比 version / path
 
 不同版本、device 或 fallback path 行为不一致时：
@@ -233,6 +272,8 @@ codegen 本身应该是一套通用规则。不要因为当前 case 暴露问题
 - 本地语法和格式：`py_compile`、`git diff --check`。
 - repro correctness：目标 device 上运行 `CHECK=1`。
 - artifact validation：检查 regenerated DSL，确认原始错误行为消失。
+
+使用解释器定位单 kernel 精度时，将解释器对比和目标设备对比都纳入验证记录。
 
 最终报告包含 command、result、generated-kernel evidence，以及不能运行的测试和原因。
 
