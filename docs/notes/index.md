@@ -33,6 +33,14 @@ title: 学习笔记
       <p>按源码说明四种 type 的适用场景、赋值覆盖、索引回退，以及 autotune 最终编译模式。</p>
     </div>
     <div>
+      <a href="compiler/codegen/welford-mask-where-pr51564.html">PR 51564 · Welford 掩码消减与 tl.where 条件复用</a>
+      <p>用 A5 上的整块与尾块对照，说明何时可以省掉边界比较，以及三个统计状态如何共用一个掩码。</p>
+    </div>
+    <div>
+      <a href="compiler/codegen/welford-rsqrt-pr51565.html">PR 51565 · Welford 归一化的 rsqrt 外提</a>
+      <p>对照同一 kernel 中按行和按列计算的两个 rsqrt，说明如何从操作数判断哪些计算可以移出输出循环。</p>
+    </div>
+    <div>
       <a href="compiler/codegen/gpu-config-npu-impact.html">GPU 配置在 Ascend NPU 中的影响</a>
       <p>补全 48 项配置的默认状态、功能与性能影响，标明 NPU 不支持项及 FakeTensor、NPUGraph 的实际生效条件。</p>
     </div>
