@@ -41,6 +41,10 @@ title: 学习笔记
       <p>对照同一 kernel 中按行和按列计算的两个 rsqrt，说明如何从操作数判断哪些计算可以移出输出循环。</p>
     </div>
     <div>
+      <a href="compiler/codegen/welford-ttadapter-pr51564-pr51565.html">Welford 在 A5 上的性能分析 · PR 51564 与 51565</a>
+      <p>逐例对照 11 个用例的 ttadapter 与设备耗时，解释哪些计算已被编译器外提、哪些掩码仍有优化空间。</p>
+    </div>
+    <div>
       <a href="compiler/codegen/gpu-config-npu-impact.html">GPU 配置在 Ascend NPU 中的影响</a>
       <p>补全 48 项配置的默认状态、功能与性能影响，标明 NPU 不支持项及 FakeTensor、NPUGraph 的实际生效条件。</p>
     </div>
