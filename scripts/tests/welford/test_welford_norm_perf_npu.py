@@ -37,6 +37,11 @@ os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "1"
 # os.environ["TORCHINDUCTOR_ENABLE_LAYERNORM_V4"] = "1"
 # os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "0"
 
+# 编译 worker 需要在启动前继承此设置，才能保留 Triton 中间产物。
+_COLLECT_TTADAPTER = os.environ.get("WELFORD_COLLECT_TTADAPTER") == "1"
+if _COLLECT_TTADAPTER:
+    os.environ["TRITON_STORE_BINARY_ONLY"] = "0"
+
 import pytest
 import torch
 import torch_npu
@@ -44,8 +49,9 @@ import csv
 import glob
 import shutil
 import atexit
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
@@ -133,6 +139,34 @@ def skip_if_no_npu():
     """如果没有 NPU 则跳过测试."""
     if not torch.npu.is_available():
         pytest.skip("NPU is not available")
+
+
+@contextmanager
+def _collect_ttadapter(tag, state):
+    """在本用例的独立编译缓存中收集 Ascend Triton IR。"""
+    if not _COLLECT_TTADAPTER:
+        yield
+        return
+
+    from torch._inductor import config
+    from torch._inductor.utils import fresh_cache
+
+    # 独立缓存避免命中已有二进制或把其他用例的 IR 一起收集。
+    with fresh_cache(), config.patch(fx_graph_remote_cache=False):
+        cache_dir = Path(os.environ["TRITON_CACHE_DIR"])
+        output_dir = Path(_RESULT_DIR) / "ttadapter" / state / tag
+        try:
+            yield
+        finally:
+            files = sorted(cache_dir.glob("*/*.ttadapter"))
+            for source in files:
+                destination = output_dir / source.relative_to(cache_dir)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            if files:
+                print(f"  [ttadapter] 已收集 {len(files)} 个文件到 {output_dir}")
+            else:
+                print(f"  [ttadapter] {tag} 的 Triton 缓存中未生成 .ttadapter 文件")
 
 
 def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
@@ -270,18 +304,18 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     else:
         print("  (welford 关闭组: 跳过 eager 性能测试)")
 
-    torch._dynamo.reset()
-    compiled_fn = torch.compile(forward, backend="inductor",
-                                fullgraph=tag in _FULLGRAPH_CASES)
-    # 预热 (确保编译完成)
-    for _ in range(3):
-        _ = compiled_fn(*args)
-    torch.npu.synchronize()
-
     state = "on" if enable else "off"
     label = "开启" if enable else "关闭"
     prof_dir = os.path.join(_RESULT_DIR, f"prof_welford_{state}_{tag}")
-    run_profiler(compiled_fn, args, prof_dir)
+    with _collect_ttadapter(tag, state):
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(forward, backend="inductor",
+                                    fullgraph=tag in _FULLGRAPH_CASES)
+        # 预热 (确保编译完成)
+        for _ in range(3):
+            _ = compiled_fn(*args)
+        torch.npu.synchronize()
+        run_profiler(compiled_fn, args, prof_dir)
     inductor_avg_time, inductor_ops = parse_op_statistic(prof_dir)
 
     print(f"  === Inductor welford {label} 算子统计 (共 {len(inductor_ops)} 个算子) ===")

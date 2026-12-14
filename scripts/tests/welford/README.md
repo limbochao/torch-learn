@@ -80,6 +80,20 @@ python -m pytest -q -s "$test_file"
 NPU 的 `result_*/` 默认只保留 `perf_summary.csv` 以及各次采集的 `op_statistic.csv` 和 `kernel_details.csv`。
 设置 `WELFORD_KEEP_FULL_PROFILE=1` 可同时保留时间线、原始采集和日志等完整 profiler 产物。
 
+### 收集 ttadapter
+
+设置 `WELFORD_COLLECT_TTADAPTER=1`，用新的 pytest 进程运行需要分析的用例。
+例如，在仓库外的工作目录收集 5036 列 LayerNorm 的编译产物。
+
+```bash
+WELFORD_COLLECT_TTADAPTER=1 python -m pytest -q -s "$test_file" -k M384_N5036
+```
+
+文件保存到 `result_*/ttadapter/<on 或 off>/<用例名>/<缓存哈希>/<kernel>.ttadapter`。
+开关默认关闭。开启后，每个用例使用独立的临时编译缓存，profiling 结束后复制原始 `.ttadapter`。
+缓存会保留本次编译生成的各个 tiling 候选，因此同一个 kernel 名可能对应多个文件。
+若该用例没有生成 `.ttadapter`，控制台会提示。此开关可与 `WELFORD_KEEP_FULL_PROFILE=1` 一起使用。
+
 ## NPU 单项核验
 
 ### PR 分支通用优化对照
