@@ -44,10 +44,11 @@ def _config_payload(config: object) -> dict[str, object]:
 class BestTilingRecorder:
     """Hook Inductor autotuners and capture their selected launch configs."""
 
-    def __init__(self, device: str) -> None:
+    def __init__(self, device: str, *, include_cache_hash: bool = False) -> None:
         if device not in ("cuda", "npu"):
             raise ValueError("device must be 'cuda' or 'npu'")
         self.device = device
+        self._include_cache_hash = include_cache_hash
         self._capturing = False
         self._records: list[dict[str, object]] = []
         self._seen: set[str] = set()
@@ -127,6 +128,7 @@ class BestTilingRecorder:
                 autotuner,
                 getattr(autotuner, "best_runtime_blocks", ()),
             ),
+            launcher=launcher,
         )
 
     def _record_grouped(self, autotuner: object, args: tuple[object, ...]) -> None:
@@ -156,6 +158,7 @@ class BestTilingRecorder:
             group_id=group_id,
             feature_inputs=feature_inputs,
             group_features=autotuner.candidate_plan.get("group_features", ()),
+            launcher=getattr(autotuner, "best_launcher_map", {}).get(group_id),
         )
 
     @staticmethod
@@ -181,6 +184,7 @@ class BestTilingRecorder:
         group_id: int | None = None,
         feature_inputs: object = (),
         group_features: object | None = None,
+        launcher: object | None = None,
     ) -> None:
         with self._lock:
             if not self._capturing:
@@ -199,6 +203,8 @@ class BestTilingRecorder:
             }
             if group_features is not None:
                 record["group_features"] = _json_value(group_features)
+            if self._include_cache_hash:
+                record["triton_cache_hash"] = getattr(launcher, "cache_hash", None)
             serialized = json.dumps(record, sort_keys=True, separators=(",", ":"))
             if serialized in self._seen:
                 return

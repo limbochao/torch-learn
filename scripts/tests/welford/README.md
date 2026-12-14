@@ -76,23 +76,47 @@ python -m pytest -q -s "$test_file"
 
 默认执行全部 85 项。只运行 10 个固定用例时追加 `-k 'not TC_LNINT_PERF_'`。
 开启组采集 eager 和 Inductor，若 Inductor 耗时比同轮 eager 高出 5% 以上，用例记为失败并照常写入汇总。
-关闭组只采集 Inductor。每次 forward 的设备耗时为 `op_statistic.csv` 的 `Total Time(us)` 之和除以 10。
-NPU 的 `result_*/` 默认只保留 `perf_summary.csv` 以及各次采集的 `op_statistic.csv` 和 `kernel_details.csv`。
-设置 `WELFORD_KEEP_FULL_PROFILE=1` 可同时保留时间线、原始采集和日志等完整 profiler 产物。
+关闭组只采集 Inductor。Profiler 预热 5 次后采集 10 次 forward，单次设备耗时为
+`op_statistic.csv` 的 `Total Time(us)` 之和除以 10。
+脚本设置 `TORCH_COMPILE_DEBUG=1`，每个用例使用独立的临时编译缓存。单图用例的结果目录如下。
+
+```text
+result_<时间戳>/
+├── perf_summary.csv
+└── <用例名>/
+    ├── prof/
+    │   ├── kernel_details.csv
+    │   ├── op_statistic.csv
+    │   └── eager/
+    │       ├── kernel_details.csv
+    │       └── op_statistic.csv
+    └── debug_trace/
+        ├── fx_graph_readable.py
+        ├── fx_graph_runnable.py
+        ├── fx_graph_transformed.py
+        ├── output_code.py
+        ├── ir_pre_fusion.txt
+        ├── ir_post_fusion.txt
+        └── <kernel>.ttadapter
+```
+
+`prof/` 中的两份 CSV 来自 Inductor，文件名沿用 CANN profiler。开启组额外写入 `prof/eager/`。
+设置 `WELFORD_KEEP_FULL_PROFILE=1` 时，每次采集还会在相应的 profiler 目录内保留 `trace_*/`。
+多图用例的 FX、IR 和生成代码分别保存在 `debug_trace/` 下的原始图目录中。
 
 ### 收集 ttadapter
 
-设置 `WELFORD_COLLECT_TTADAPTER=1`，用新的 pytest 进程运行需要分析的用例。
+在 `default` NPU 后端设置 `WELFORD_COLLECT_TTADAPTER=1`，用新的 pytest 进程运行需要分析的用例。
 例如，在仓库外的工作目录收集 5036 列 LayerNorm 的编译产物。
 
 ```bash
 WELFORD_COLLECT_TTADAPTER=1 python -m pytest -q -s "$test_file" -k M384_N5036
 ```
 
-文件保存到 `result_*/ttadapter/<on 或 off>/<用例名>/<缓存哈希>/<kernel>.ttadapter`。
-开关默认关闭。开启后，每个用例使用独立的临时编译缓存，profiling 结束后复制原始 `.ttadapter`。
-缓存会保留本次编译生成的各个 tiling 候选，因此同一个 kernel 名可能对应多个文件。
-若该用例没有生成 `.ttadapter`，控制台会提示。此开关可与 `WELFORD_KEEP_FULL_PROFILE=1` 一起使用。
+开关默认关闭。开启后，脚本在最后一次预热记录实际执行的 Triton launcher，并按 launcher 的缓存哈希复制
+对应的原始 `.ttadapter` 到 `result_*/<用例名>/debug_trace/`。同一 forward 发射多个 Triton kernel 时，
+每个实际使用的编译产物各保留一份。若实际选中的文件同名，脚本在文件名中加入缓存哈希。
+无法取得 launcher 或对应 IR 时，控制台会提示。此开关可与 `WELFORD_KEEP_FULL_PROFILE=1` 一起使用。
 
 ## NPU 单项核验
 

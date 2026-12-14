@@ -31,11 +31,25 @@
 # welford 开关: 二选一, 手动注释/放开对应两行
 #   开启welford: TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0 + TORCHINDUCTOR_ENABLE_WELFORD=1
 #   关闭welford: TORCHINDUCTOR_ENABLE_LAYERNORM_V4=1 + TORCHINDUCTOR_ENABLE_WELFORD=0
+import atexit
+import csv
+import glob
 import os
+import shutil
+import sys
+from contextlib import nullcontext
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
+
 os.environ["TORCHINDUCTOR_ENABLE_LAYERNORM_V4"] = "0"
 os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "1"
 # os.environ["TORCHINDUCTOR_ENABLE_LAYERNORM_V4"] = "1"
 # os.environ["TORCHINDUCTOR_ENABLE_WELFORD"] = "0"
+
+_RESULT_DIR = Path.cwd() / f"result_{datetime.now():%Y%m%d_%H%M%S_%f}"
+os.environ["TORCH_COMPILE_DEBUG"] = "1"
+os.environ["TORCH_COMPILE_DEBUG_DIR"] = str(_RESULT_DIR)
 
 # 编译 worker 需要在启动前继承此设置，才能保留 Triton 中间产物。
 _COLLECT_TTADAPTER = os.environ.get("WELFORD_COLLECT_TTADAPTER") == "1"
@@ -45,14 +59,6 @@ if _COLLECT_TTADAPTER:
 import pytest
 import torch
 import torch_npu
-import csv
-import glob
-import shutil
-import atexit
-from contextlib import contextmanager, nullcontext
-from datetime import datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from torch_npu.profiler import tensorboard_trace_handler
 from torch import empty_strided
 from torch._dynamo.testing import rand_strided
@@ -61,7 +67,7 @@ EPSILON = 1e-6
 
 # profiler schedule 中 active 采样的迭代次数 (用于 Total Time 求和后取平均)
 _PROF_ACTIVE_ITERS = 10
-TOTAL_STEP = 26
+TOTAL_STEP = 21
 
 # 劣化验收阈值: 开启welford的inductor 相比 eager 耗时不超过 eager 的 105%
 # ============================================================
@@ -81,10 +87,6 @@ _FULLGRAPH_CASES = {
 # ============================================================
 # 结果收集: result_<时间戳> 目录 + 退出时输出 CSV 汇总
 # ============================================================
-
-_RESULT_DIR = os.path.join(
-    os.getcwd(), f"result_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-os.makedirs(_RESULT_DIR, exist_ok=True)
 
 # 每条记录: (用例名, 规约轴长度, welford开关, inductor耗时us, eager耗时us)
 _PERF_RESULTS = []
@@ -141,43 +143,101 @@ def skip_if_no_npu():
         pytest.skip("NPU is not available")
 
 
-@contextmanager
-def _collect_ttadapter(tag, state):
-    """在本用例的独立编译缓存中收集 Ascend Triton IR。"""
-    if not _COLLECT_TTADAPTER:
-        yield
-        return
+def _record_selected_kernels(compiled_fn, args):
+    """在一次预热中记录实际使用的 launcher。"""
+    tools_dir = str(Path(__file__).resolve().parents[2] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from autotune_tiling import BestTilingRecorder
 
+    recorder = BestTilingRecorder("npu", include_cache_hash=True)
+    try:
+        recorder.install()
+        recorder.start_capture()
+        compiled_fn(*args)
+        return recorder.stop_capture()
+    finally:
+        recorder.uninstall()
+
+
+def _save_selected_ttadapter(records, cache_dir, debug_dir):
+    files_by_name = {}
+    for kernel_name, cache_hash in sorted({
+        (record["kernel_name"], record["triton_cache_hash"] or "") for record in records
+    }):
+        files = sorted((cache_dir / cache_hash).glob("*.ttadapter")) if cache_hash else []
+        if not files:
+            print(f"  [ttadapter] {kernel_name} 的选中配置未找到 .ttadapter（缓存哈希 {cache_hash or '无'}）")
+        for source in files:
+            files_by_name.setdefault(source.name, set()).add(source)
+
+    for name, sources in files_by_name.items():
+        for source in sorted(sources):
+            output_name = name if len(sources) == 1 else f"{source.stem}.{source.parent.name}.ttadapter"
+            shutil.copy2(source, debug_dir / output_name)
+    if not records:
+        print("  [ttadapter] 本次 forward 未捕获 Triton launcher")
+
+
+def _save_inductor_debug(source_dir, debug_dir):
+    graphs = sorted(path for path in source_dir.glob("torchinductor/*") if path.is_dir())
+    for graph_dir in graphs:
+        destination = debug_dir if len(graphs) == 1 else debug_dir / graph_dir.name
+        shutil.copytree(graph_dir, destination, dirs_exist_ok=True)
+    if not graphs:
+        print(f"  [debug trace] 未生成 Inductor 图产物（{debug_dir.parent.name}）")
+
+
+def _profile_inductor(tag, forward, args, case_dir):
+    from torch._dynamo import config as dynamo_config
+    from torch._functorch import config as functorch_config
     from torch._inductor import config
     from torch._inductor.utils import fresh_cache
 
-    # 独立缓存避免命中已有二进制或把其他用例的 IR 一起收集。
-    with fresh_cache(), config.patch(fx_graph_remote_cache=False):
-        cache_dir = Path(os.environ["TRITON_CACHE_DIR"])
-        output_dir = Path(_RESULT_DIR) / "ttadapter" / state / tag
-        try:
-            yield
-        finally:
-            files = sorted(cache_dir.glob("*/*.ttadapter"))
-            for source in files:
-                destination = output_dir / source.relative_to(cache_dir)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
-            if files:
-                print(f"  [ttadapter] 已收集 {len(files)} 个文件到 {output_dir}")
-            else:
-                print(f"  [ttadapter] {tag} 的 Triton 缓存中未生成 .ttadapter 文件")
+    prof_dir = case_dir / "prof"
+    debug_dir = case_dir / "debug_trace"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    records = None
+    with TemporaryDirectory(prefix="welford-compile-") as tmp_dir, fresh_cache(dir=tmp_dir):
+        trace_dir = Path(tmp_dir) / "trace"
+        triton_cache = Path(os.environ["TRITON_CACHE_DIR"])
+        # 需要实际执行 lowering，才能输出本用例的 FX、IR 和生成代码。
+        with (
+            dynamo_config.patch(debug_dir_root=str(trace_dir)),
+            functorch_config.patch(enable_remote_autograd_cache=False),
+            config.patch({
+                "fx_graph_cache": False,
+                "fx_graph_remote_cache": False,
+                "trace.enabled": True,
+                "trace.debug_dir": str(trace_dir),
+            }),
+        ):
+            try:
+                torch._dynamo.reset()
+                compiled_fn = torch.compile(forward, backend="inductor", fullgraph=tag in _FULLGRAPH_CASES)
+                for _ in range(2):
+                    compiled_fn(*args)
+                if _COLLECT_TTADAPTER:
+                    records = _record_selected_kernels(compiled_fn, args)
+                else:
+                    compiled_fn(*args)
+                torch.npu.synchronize()
+                run_profiler(compiled_fn, args, prof_dir)
+            finally:
+                _save_inductor_debug(trace_dir, debug_dir)
+                if records is not None:
+                    _save_selected_ttadapter(records, triton_cache, debug_dir)
+    return prof_dir
 
 
 def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
-    """同步每个 profiler step，预热 10 次后采集 10 次 forward 的设备耗时。"""
-    wait, warmup, skip_first = 1, 10, 1
+    """同步每个 profiler step，预热 5 次后采集 10 次 forward 的设备耗时。"""
+    wait, warmup, skip_first = 1, 5, 1
     if num_iters < skip_first + wait + warmup + _PROF_ACTIVE_ITERS:
         raise ValueError(f"num_iters={num_iters} is too small to capture {_PROF_ACTIVE_ITERS} active forwards")
 
-    if os.path.exists(prof_dir):
-        shutil.rmtree(prof_dir)
-    os.makedirs(prof_dir, exist_ok=True)
+    prof_dir = Path(prof_dir)
+    prof_dir.mkdir(parents=True, exist_ok=True)
 
     experimental_config = torch_npu.profiler._ExperimentalConfig(
         aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
@@ -187,7 +247,10 @@ def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
     )
 
     keep_full_profile = os.environ.get("WELFORD_KEEP_FULL_PROFILE") == "1"
-    profile_output = nullcontext(prof_dir) if keep_full_profile else TemporaryDirectory(dir=prof_dir)
+    if keep_full_profile:
+        profile_output = nullcontext(mkdtemp(prefix="trace_", dir=prof_dir))
+    else:
+        profile_output = TemporaryDirectory(dir=prof_dir)
     with profile_output as trace_dir:
         torch.npu.synchronize()
         with torch_npu.profiler.profile(
@@ -208,12 +271,14 @@ def run_profiler(fn, args, prof_dir, num_iters=TOTAL_STEP):
                 torch.npu.synchronize()
                 prof.step()
 
-        if not keep_full_profile:
-            for csv_name in ("op_statistic.csv", "kernel_details.csv"):
-                for csv_path in glob.iglob(os.path.join(trace_dir, "**", csv_name), recursive=True):
-                    output_path = os.path.join(prof_dir, os.path.relpath(csv_path, trace_dir))
-                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-                    shutil.copy2(csv_path, output_path)
+        trace_dir = Path(trace_dir)
+        stats_csv = next(trace_dir.rglob("op_statistic.csv"), None)
+        if stats_csv is None:
+            raise FileNotFoundError(f"op_statistic.csv not found under {trace_dir}")
+        shutil.copy2(stats_csv, prof_dir / stats_csv.name)
+        kernels_csv = next(trace_dir.rglob("kernel_details.csv"), None)
+        if kernels_csv is not None:
+            shutil.copy2(kernels_csv, prof_dir / kernels_csv.name)
 
     return prof_dir
 
@@ -225,14 +290,16 @@ def parse_op_statistic(prof_dir):
     除以 active 采样次数 (_PROF_ACTIVE_ITERS) 作为单次迭代平均总耗时.
     Returns: (total_avg_time, op_details)
     """
-    csv_pattern = os.path.join(prof_dir, "**", "ASCEND_PROFILER_OUTPUT", "op_statistic.csv")
-    csv_files = glob.glob(csv_pattern, recursive=True)
-    if not csv_files:
-        csv_files = glob.glob(os.path.join(prof_dir, "**", "op_statistic.csv"), recursive=True)
-    if not csv_files:
-        raise FileNotFoundError(f"op_statistic.csv not found under {prof_dir}")
-
-    csv_file = csv_files[0]
+    csv_file = Path(prof_dir) / "op_statistic.csv"
+    if not csv_file.is_file():
+        # 旧的采集结果保留原生 profiler 目录层级。
+        csv_pattern = os.path.join(prof_dir, "**", "ASCEND_PROFILER_OUTPUT", "op_statistic.csv")
+        csv_files = glob.glob(csv_pattern, recursive=True)
+        if not csv_files:
+            csv_files = glob.glob(os.path.join(prof_dir, "**", "op_statistic.csv"), recursive=True)
+        if not csv_files:
+            raise FileNotFoundError(f"op_statistic.csv not found under {prof_dir}")
+        csv_file = csv_files[0]
     total_time_sum = 0.0
     op_details = []
 
@@ -282,6 +349,9 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     enable = os.environ.get('TORCHINDUCTOR_ENABLE_WELFORD', '1') == '1'
 
     print(f"\n[{tag}] dtype={dtype}, shape={shape}")
+    case_dir = _RESULT_DIR / tag
+    if case_dir.exists():
+        shutil.rmtree(case_dir)
 
     # eager 路径: 仅开启组需要 (对照组), 关闭组不跑 eager
     eager_avg_time = None
@@ -291,7 +361,7 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
             _ = eager_fn(*args)
         torch.npu.synchronize()
 
-        eager_prof_dir = os.path.join(_RESULT_DIR, f"prof_eager_{tag}")
+        eager_prof_dir = case_dir / "prof" / "eager"
         run_profiler(eager_fn, args, eager_prof_dir)
         eager_avg_time, eager_ops = parse_op_statistic(eager_prof_dir)
 
@@ -304,18 +374,8 @@ def run_perf_compare(tag, forward, args, dtype, shape, rnumel=None):
     else:
         print("  (welford 关闭组: 跳过 eager 性能测试)")
 
-    state = "on" if enable else "off"
     label = "开启" if enable else "关闭"
-    prof_dir = os.path.join(_RESULT_DIR, f"prof_welford_{state}_{tag}")
-    with _collect_ttadapter(tag, state):
-        torch._dynamo.reset()
-        compiled_fn = torch.compile(forward, backend="inductor",
-                                    fullgraph=tag in _FULLGRAPH_CASES)
-        # 预热 (确保编译完成)
-        for _ in range(3):
-            _ = compiled_fn(*args)
-        torch.npu.synchronize()
-        run_profiler(compiled_fn, args, prof_dir)
+    prof_dir = _profile_inductor(tag, forward, args, case_dir)
     inductor_avg_time, inductor_ops = parse_op_statistic(prof_dir)
 
     print(f"  === Inductor welford {label} 算子统计 (共 {len(inductor_ops)} 个算子) ===")
