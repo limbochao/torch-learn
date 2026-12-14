@@ -33,6 +33,10 @@ title: 学习笔记
       <p>按源码说明四种 type 的适用场景、赋值覆盖、索引回退，以及 autotune 最终编译模式。</p>
     </div>
     <div>
+      <a href="compiler/codegen/welford-pr51564-design-and-validation.html">PR 51564 · Welford 掩码优化的逐文件解读与 A5 验证</a>
+      <p>按文件解释整块判定、条件复用和回归测试，对照 11 个用例的后端产物、标量时间与设备总耗时。</p>
+    </div>
+    <div>
       <a href="compiler/codegen/welford-mask-where-pr51564.html">PR 51564 · Welford 掩码消减与 tl.where 条件复用</a>
       <p>用 A5 上的整块与尾块对照，说明何时可以省掉边界比较，以及三个统计状态如何共用一个掩码。</p>
     </div>
