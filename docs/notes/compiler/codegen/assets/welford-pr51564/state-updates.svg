@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="640" height="480" viewBox="0 0 576 432" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">循环 Welford 的三项状态如何选择新旧值</title>
+  <desc id="desc">只考虑归约轴边界。基线把同一条件分别写入均值、中心平方和、计数的三次选择。
+    全部整除时直接使用三个新值。有尾块时每轮生成一份 valid，供三个 tl.where 共用。</desc>
+  <style>
+    text { font: 21px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; text-anchor: middle }
+    .code { font: 20px ui-monospace, Consolas, "DejaVu Sans Mono", monospace }
+    .heading { font-size: 23px; font-weight: 600 }
+    .paper { fill: #fff }
+    .ink { fill: #172b40 }
+    .muted { fill: #526273 }
+    .rule { stroke: #d8e0e6 }
+    .wire { stroke: #687d93 }
+    .condition { fill: #ffefd2 }
+    .test { fill: #93500b }
+    .choice { fill: #e9f0fc }
+    .select { fill: #23519e }
+    .direct { fill: #096a60 }
+    .bypass { stroke: #087c6e }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #121d29 }
+      .ink { fill: #e2ebf3 }
+      .muted { fill: #b8c8d5 }
+      .rule { stroke: #394a5c }
+      .wire { stroke: #99acbe }
+      .condition { fill: #422e1a }
+      .test { fill: #ffcc88 }
+      .choice { fill: #1e3456 }
+      .select { fill: #bad5ff }
+      .direct { fill: #89edda }
+      .bypass { stroke: #66cfbc }
+    }
+  </style>
+  <defs>
+    <rect id="predicate" x="153" y="-17" width="99" height="34" rx="5" class="condition"/>
+    <g id="inline">
+      <use xlink:href="#predicate"/>
+      <text x="202.5" y="7" class="test">组合条件</text>
+    </g>
+    <g id="choose">
+      <rect x="308" y="-17" width="117" height="34" rx="5" class="choice"/>
+      <text x="366.5" y="7" class="select code">tl.where</text>
+      <path d="M279 0H299 M293 -5 299 0 293 5 M434 0H461 M455 -5 461 0 455 5" class="wire"/>
+    </g>
+    <g id="three-choices">
+      <use xlink:href="#choose" y="-44"/>
+      <use xlink:href="#choose"/>
+      <use xlink:href="#choose" y="44"/>
+    </g>
+    <g id="states" class="ink">
+      <text x="515" y="-37" class="code">mean</text>
+      <text x="515" y="7" class="code">m2</text>
+      <text x="515" y="51" class="code">weight</text>
+    </g>
+    <path id="direct" d="M309 0H461 M455 -5 461 0 455 5" class="bypass"/>
+  </defs>
+
+  <rect width="576" height="432" rx="8" class="paper"/>
+  <path d="M16 144H560 M16 288H560 M134 16V128 M134 160V272 M134 304V416" class="rule" fill="none"/>
+  <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- The baseline inlines the same predicate in each selection. -->
+    <g transform="translate(0 72)">
+      <text x="71" y="-25" class="ink heading">基线</text>
+      <text x="71" y="9" class="muted">3 份条件</text>
+      <text x="71" y="40" class="muted">3 次选择</text>
+      <use xlink:href="#inline" y="-44"/>
+      <use xlink:href="#inline"/>
+      <use xlink:href="#inline" y="44"/>
+      <path d="M260 -44H279 M260 0H279 M260 44H279" class="wire"/>
+      <use xlink:href="#three-choices"/>
+      <use xlink:href="#states"/>
+    </g>
+
+    <!-- A full tile with only R bounds needs no state selection. -->
+    <g transform="translate(0 216)">
+      <text x="71" y="-25" class="direct heading">全是整块</text>
+      <text x="71" y="9" class="muted">0 份条件</text>
+      <text x="71" y="40" class="muted">0 次选择</text>
+      <text x="225" y="-37" class="direct code">mean_next</text>
+      <text x="225" y="7" class="direct code">m2_next</text>
+      <text x="225" y="51" class="direct code">weight_next</text>
+      <use xlink:href="#direct" y="-44"/>
+      <use xlink:href="#direct"/>
+      <use xlink:href="#direct" y="44"/>
+      <use xlink:href="#states"/>
+    </g>
+
+    <!-- A masked iteration shares its predicate across all three states. -->
+    <g transform="translate(0 360)">
+      <text x="71" y="-25" class="test heading">有尾块</text>
+      <text x="71" y="9" class="muted">1 份条件</text>
+      <text x="71" y="40" class="muted">3 次选择</text>
+      <use xlink:href="#predicate"/>
+      <text x="202.5" y="7" class="test code">valid</text>
+      <path d="M260 0H279 M279 -44V44" class="wire"/>
+      <circle cx="279" cy="0" r="3.5" class="muted"/>
+      <use xlink:href="#three-choices"/>
+      <use xlink:href="#states"/>
+    </g>
+  </g>
+</svg>
