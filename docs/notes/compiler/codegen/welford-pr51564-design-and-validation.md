@@ -10,7 +10,7 @@ Welford 的更新公式、合并算法和分块选择都沿用基线。改动集
 - **整块时消除判断。** 编译时能证明每个位置都有效，就省去归约轴的边界比较和三次新旧状态选择。
 - **仍需判断时复用条件。** 多轴归约每轮只构造一次有效性条件，交给均值、中心平方和与计数共同使用。
 
-[整体思路](#design) · [逐文件实现](#implementation) · [独立 PR 回归](#regression) ·
+[整体思路](#design) · [修改前后的 DSL](#dsl-diff) · [逐文件实现](#implementation) · [独立 PR 回归](#regression) ·
 [11 例设备耗时](#a5-results) · [后端产物](#adapter-diff) · [优化方向](#full-path) · [联合对照](#a5-comparison)
 
 <a id="design"></a>
@@ -87,6 +87,186 @@ Welford 的更新公式、合并算法和分块选择都沿用基线。改动集
 以 8192 列 LayerNorm 为例，标量处理时间减少 **9.6540 µs**，整核配对节省量为 **−0.1440 µs**，
 95% 置信区间覆盖零。另一次实验同时切换计数方式和统计量合并算法，完整整块路径节省 **19.4045 µs**。
 这部分收益不能单独归给掩码简化。
+
+<a id="dsl-diff"></a>
+
+## 修改前后的 Triton DSL 对照
+
+下面对比 A5 上两个 `torch.var_mean(x, dim=(0, 2), correction=0)` 用例生成的 `triton_red_fused_var_mean_0`。
+修改前用 `c3e87d8f2a`，修改后用 `66509503e5`。两版的代码生成器分别与独立 PR 的基线和最终提交一致。
+块长取自[独立 PR 的分块记录](#regression)，与后文性能分支的选优结果分开看。
+
+**`-` 表示修改前，`+` 表示修改后。** 每例先给出代入块长后的等价示意，省略循环和共同的统计公式。
+基线中三个 `tl.where` 的第一个参数逐字相同，每处长达 328 个字符，示意中用 `tl.reshape(…)` 代指。
+展开下方的原始差异，可以看到完整表达式和 Inductor 为不同块长生成的两条备选分支。
+
+### 512 列整块 · 三条状态选择变成直接赋值
+
+输入 `(32, 64, 512)`，归约轴按 `32 × 512` 分块。`512 % 512 == 0` 和 `32 % 32 == 0` 同时成立。
+**看 `r1_mask`、`r2_mask` 的定义和末尾三行赋值。** 读取地址和 `tl.load` 的参数保持原样，两个轴掩码变成全真。
+
+```diff
+- r2_mask = r2 < r2_numel
++ r2_mask = tl.full(r2.shape, True, tl.int1)
+- r1_mask = r1 < r1_numel
++ r1_mask = tl.full(r1.shape, True, tl.int1)
+  tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask, other=0.0)
+
+- tmp2_mean = tl.where(tl.reshape(…), tmp2_mean_next, tmp2_mean)
+- tmp2_m2 = tl.where(tl.reshape(…), tmp2_m2_next, tmp2_m2)
+- tmp2_weight = tl.where(tl.reshape(…), tmp2_weight_next, tmp2_weight)
++ tmp2_mean = tmp2_mean_next
++ tmp2_m2 = tmp2_m2_next
++ tmp2_weight = tmp2_weight_next
+```
+
+**为什么修改后的 DSL 里还能搜到 `tl.where`？** 在 Triton 编译具体分块之前，Inductor 在第 114 行写出了两条分支。
+
+```python
+                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
+```
+
+代入本次块长，`if` 条件为真，取 `tmp2_mean_next`。第 101 行的 `if not (...)` 条件为假，
+构造 `tmp2_valid` 的整段代码也随之跳过。`m2`、`weight` 同理。
+
+<details markdown="1">
+<summary>展开 512 列用例的原始 DSL 差异 · 修改前第 81–105 行，修改后第 81–117 行</summary>
+
+```diff
+--- master/var-512.py
++++ mask/var-512.py
+@@ -81,3 +81,5 @@
+ def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel, r1_numel, X0BLOCK, R2BLOCK_SUB : tl.constexpr, R1BLOCK_SUB : tl.constexpr):
++    r2_numel = 32
++    r1_numel = 512
+     x0_offset = tl.program_id(0) * X0BLOCK
+     base_r2= tl.arange(0, R2BLOCK_SUB)
+@@ -91,15 +93,25 @@
+         for loop_r2 in range(loops_r2):
+             r2 = (loop_r2 * R2BLOCK_SUB) + base_r2[:,None]
+-            r2_mask = r2 < r2_numel
++            r2_mask = tl.full(r2.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r2 < r2_numel
+             for loop_r1 in range(loops_r1):
+                 r1 = (loop_r1 * R1BLOCK_SUB) + base_r1[None,:]
+-                r1_mask = r1 < r1_numel
++                r1_mask = tl.full(r1.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r1 < r1_numel
+                 tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask, other=0.0)
+                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
++                if not (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0):
++                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
++                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
++                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
++                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
++                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
++                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
++                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
+                 tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
+                 tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
+                 tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
+-                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
+-                tmp2_m2 = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_m2_next, tmp2_m2)
+-                tmp2_weight = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_weight_next, tmp2_weight)
++                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
++                tmp2_m2 = tmp2_m2_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
++                tmp2_weight = tmp2_weight_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
+         tmp3, tmp4, tmp5 = triton_helpers.welford(tmp2_mean, tmp2_m2, tmp2_weight, 0)
+```
+
+</details>
+
+<a id="dsl-tail"></a>
+
+### 257 列尾块 · 三条选择共用一个条件
+
+输入 `(16, 8, 257)`，归约轴按 `16 × 64` 分块。虽然 `16 % 16 == 0`，但 `257 % 64 == 1`，
+整块条件为假。**看三个 `tl.where` 的第一个参数。** 过去三次内联同一表达式，现在每轮生成一个 `tmp2_valid`，
+再分别选择均值、中心平方和与计数。两条轴掩码仍取比较分支。
+
+```diff
+  r2_mask = r2 < r2_numel
+  r1_mask = r1 < r1_numel
+  tmp0 = tl.load(in_ptr0 + (r1 + 257*x0 + 2056*r2), r1_mask & r2_mask, other=0.0)
+
++ tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
++ tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
++ tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
++ tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
++ tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
++ tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
++ tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
++ tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
++ tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
+
+- tmp2_mean = tl.where(tl.reshape(…), tmp2_mean_next, tmp2_mean)
+- tmp2_m2 = tl.where(tl.reshape(…), tmp2_m2_next, tmp2_m2)
+- tmp2_weight = tl.where(tl.reshape(…), tmp2_weight_next, tmp2_weight)
++ tmp2_mean = tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
++ tmp2_m2 = tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
++ tmp2_weight = tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
+```
+
+基线第 102–104 行分别展开了同一段广播和变形。修改后第 101–110 行将 `[16, 1]` 和 `[1, 64]` 的掩码
+按位相与，再展平成 1024 个布尔值。第 114–116 行共同读取这个结果。
+第五轮只有 16 个位置为真，其他 1008 个位置的三项状态都保留旧值。
+
+<details markdown="1">
+<summary>展开 257 列用例的原始 DSL 差异 · 修改前第 81–105 行，修改后第 81–117 行</summary>
+
+```diff
+--- master/var-257.py
++++ mask/var-257.py
+@@ -81,3 +81,5 @@
+ def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel, r1_numel, X0BLOCK, R2BLOCK_SUB : tl.constexpr, R1BLOCK_SUB : tl.constexpr):
++    r2_numel = 16
++    r1_numel = 257
+     x0_offset = tl.program_id(0) * X0BLOCK
+     base_r2= tl.arange(0, R2BLOCK_SUB)
+@@ -91,15 +93,25 @@
+         for loop_r2 in range(loops_r2):
+             r2 = (loop_r2 * R2BLOCK_SUB) + base_r2[:,None]
+-            r2_mask = r2 < r2_numel
++            r2_mask = tl.full(r2.shape, True, tl.int1) if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else r2 < r2_numel
+             for loop_r1 in range(loops_r1):
+                 r1 = (loop_r1 * R1BLOCK_SUB) + base_r1[None,:]
+-                r1_mask = r1 < r1_numel
++                r1_mask = tl.full(r1.shape, True, tl.int1) if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else r1 < r1_numel
+                 tmp0 = tl.load(in_ptr0 + (r1 + 257*x0 + 2056*r2), r1_mask & r2_mask, other=0.0)
+                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
++                if not (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0):
++                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
++                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
++                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
++                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
++                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
++                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
++                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
+                 tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
+                 tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
+                 tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
+-                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
+-                tmp2_m2 = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_m2_next, tmp2_m2)
+-                tmp2_weight = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_weight_next, tmp2_weight)
++                tmp2_mean = tmp2_mean_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
++                tmp2_m2 = tmp2_m2_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
++                tmp2_weight = tmp2_weight_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
+         tmp3, tmp4, tmp5 = triton_helpers.welford(tmp2_mean, tmp2_m2, tmp2_weight, 0)
+```
+
+</details>
+
+**两例都保留了首次采样的两条 `tl.where`。** 它们判断一个位置之前有没有收到过有效样本，
+边界掩码判断本轮的样本是否有效。候选状态计算、下面两行初始化和循环结束后的 `triton_helpers.welford` 合并都没变。
+
+```python
+                tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
+                tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
+```
+
+这些差异描述的是 Inductor 生成的源码。后端仍可合并相同表达式，实际少了哪些设备操作见[编译产物对照](#adapter-diff)。
 
 <a id="implementation"></a>
 
@@ -189,7 +369,7 @@ Inductor 生成代码时既知道各轴的索引范围，也知道掩码来自�
 同一坐标参与不同方向的广播时会有 `r1`、`r1_1` 等名字，所有别名都要执行相同的判断。
 PR 也把已有的静态向量外轴规则应用到它的别名。[掩码生成][mask]
 
-下面是 A5 为连续 FP32 输入 `x[16, 8, 257]` 生成的 Triton 源码（DSL）。整除分支用 `tl.full(r1.shape, True, tl.int1)`
+在 [257 列的 DSL](#dsl-tail) 中，整除分支用 `tl.full(r1.shape, True, tl.int1)`
 保留一整条轴的布尔张量，尾块分支继续逐位置比较。保留形状很重要，例如将 `[X, 1]` 的行条件
 与 `[1, R]` 的全真掩码相与，结果形状为 `[X, R]`。换成标量 `True` 只会得到 `[X, 1]`，
 后续直接 `reshape` 无法把元素数从 X 变成 X × R。
@@ -205,11 +385,7 @@ PR 也把已有的静态向量外轴规则应用到它的别名。[掩码生成]
 
 ### 3. 将同一个条件交给三条状态更新
 
-基线在更新 `mean` 时内联了整段有效性条件。`m2`、`weight` 又各自内联一次同样的首参数。
-
-```python
-                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
-```
+在 [257 列用例](#dsl-tail)中，三个 `tl.where` 的首参数由内联表达式变成了 `tmp2_valid`。
 
 `reduction()` 先收集轴掩码和额外的 `_load_mask`。对于有掩码的多轴循环 Welford，
 PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回生成的变量名。
@@ -256,30 +432,7 @@ PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回
 第五轮只有列索引 256 有效。16 个 lane 的计数为 5，1008 个 lane 的计数为 4，
 合计 `16 × 5 + 1008 × 4 = 4112`，正好等于 `16 × 257`。若把补零也纳入统计，计数会变成 5120。
 
-下面的 `tmp2_valid` 先由 `[16, 1]` 和 `[1, 64]` 两个方向的掩码组合，再展平成 1024 个布尔值。
-三个状态据此一起更新或一起保留。`weight == 0` 另行处理每个 lane 的第一个有效样本。
-
-```python
-                if not (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0):
-                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
-                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
-                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
-                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
-                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
-                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
-                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
-                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
-                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
-                tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
-                tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
-                tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
-                tmp2_mean = tmp2_mean_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-                tmp2_m2 = tmp2_m2_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
-                tmp2_weight = tmp2_weight_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
-```
-
-因此，尾块路径把**三份内联条件合为一份**，仍需要三次状态选择。对 `(32, 64, 512)`，
-当次选中 `32 × 512`，两个轴都整除，且只有 R 轴掩码，三项状态都能直接使用 `*_next`。
+第一个有效样本的初始化仍由 `weight == 0` 控制。[两组原始 DSL 差异](#dsl-diff)中可以分别核对初始化和边界选择。
 
 ### 4. 区分轴边界、整行有效性和额外载入条件
 
