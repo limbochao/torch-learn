@@ -1,37 +1,43 @@
 ---
-title: PR 51564 · Welford 整块掩码消减、条件复用与 A5 验证
+title: PR 51564 · 计算均值和方差时，Welford 可以省掉哪些判断？
 ---
 
-# PR 51564 · Welford 整块掩码消减、条件复用与 A5 验证
+# PR 51564 · 计算均值和方差时，Welford 可以省掉哪些判断？
 
-[PR 51564][pr] 让 Inductor 生成的循环 Welford 代码少做重复的样本有效性判断。
-Welford 的更新公式、合并算法和分块选择都沿用基线。改动集中在两个地方。
+假设每次读 4096 个数。一行有 8192 个数，读两次刚好读完，还需要逐个检查有没有越界吗？
+如果这一行少一个数，第二次读取就会多出一个空位。算均值时，怎样才能跳过它？
 
-- **整块时消除判断。** 编译时能证明每个位置都有效，就省去归约轴的边界比较和三次新旧状态选择。
-- **仍需判断时复用条件。** 多轴归约每轮只构造一次有效性条件，交给均值、中心平方和与计数共同使用。
+[PR 51564][pr] 改了 PyTorch 编译器为昇腾 NPU 生成的代码。原来的 Welford 循环能正确计算均值和方差，
+但在每轮更新时会反复判断同一个样本能不能计入统计。新代码**能证明每一块都装满时，省去相应的边界判断。
+多维归约仍需判断时，只生成一份条件，供均值、平方差之和和计数共用。** 统计公式、合并方式和分块选择保持不变。
 
-[整体思路](#design) · [完整 kernel 对照](#dsl-diff) · [改动文件](#implementation) · [逐项对照 DSL](#dsl-numels) ·
-[独立 PR 回归](#regression) · [11 例设备耗时](#a5-results) · [后端产物](#adapter-diff) ·
-[优化方向](#full-path) · [联合对照](#a5-comparison)
+独立 PR 在 Ascend 950（A5）上通过了 **15 项回归**。
+另一条性能分支上，11 个用例中有 5 个简化了后端生成的代码，**没有一例测出明确的单次前向加速**。
+[查看验证范围和计时](#results)
 
 <a id="design"></a>
 
-## 整体思路
+## 为什么读到两个零，却只能算一个
 
-### 为什么读取时有了掩码，更新时还要再判断
+以 PR 里的 [`torch.var_mean` 测试][var-test]为例。它对输入的第 0 维和第 2 维求方差与均值，保留中间一维。
 
-循环 Welford 把参与统计的维度（R 轴）分块，每轮读一块。块内每个位置（lane）跨轮维护一组状态
-`(mean, m2, weight)`，分别表示均值、相对均值的平方差之和与有效样本数。
-掩码是标记每个位置是否有效的布尔条件。每轮先算出候选新状态，再按掩码决定接受新状态还是保留旧状态。
-循环结束后，才把各位置的状态合并成最终结果。
-[循环更新][update] · [合并公式][merge]
+```python
+# x 的形状为 (16, 8, 257)
+variance, mean = torch.var_mean(x, dim=(0, 2), correction=0)
+```
 
-以 [`torch.var_mean(x, dim=(0, 2), correction=0)`][var-test] 为例。输入形状为 `(16, 8, 257)`，
-固定中间一维的一个下标，每个输出要统计 `16 × 257` 个样本。独立 PR 的 A5 对照选中 `16 × 64` 的块。
-前四轮处理列 0 到 255，第五轮覆盖列 256 到 319，只有索引 256 有效。
+结果有 8 组。任选一组，把对应的 `x[:, i, :]` 看成一张 **16 行、257 列**的表，共 `16 × 257 = 4112` 个样本。
+把许多输入汇成一个结果的过程叫归约，这里的行和列就是两个归约轴（R 轴）。
+这次实测中，计算程序每轮处理 16 行、每行 64 列。前四轮覆盖 256 列，第五轮每行只剩 1 列。
+最后这块没装满，称为尾块。
 
-从 16 行里取一行，跟踪每块的前两个位置。假设它们前四轮都读到 5，旧状态都是 `(5, 0, 4)`。
-第五轮，索引 256 恰好存了一个零，索引 257 已经越界。`tl.load` 对后一个位置按 `other=0.0` 补零。
+Welford 算法可以边读数据边更新统计量。块内的每个位置跨轮保留三个数
+`(mean, m2, weight)`，依次是均值、相对均值的平方差之和、已计入的样本数。
+所有块处理完，再把各位置的统计量[合并][merge]。本例用 `correction=0`，最终方差等于合并后的 `m2` 除以 4112。
+
+列号从 0 开始。跟踪同一行中每块的前两格，第一格依次对应列 `0、64、128、192、256`，第二格对应列 `1、65、129、193、257`。
+假设前四轮这两格每次都读到 5，两个位置的状态都是 `(5, 0, 4)`。
+第五轮，一个读到了输入里真实的 0，另一个越过了行尾，读取指令用 0 填了空位。
 
 <figure>
   <a href="assets/welford-pr51564/tail-mask.svg">
@@ -41,72 +47,305 @@ Welford 的更新公式、合并算法和分块选择都沿用基线。改动集
   <figcaption>图 1　每个小格代表一列。第五轮每行只有第一格贡献样本，另外 63 格都保留旧状态。</figcaption>
 </figure>
 
-索引 256 对应的位置接收了第五个样本，均值变为 4，中心平方和为 `4 × (5 − 4)² + (0 − 4)² = 20`。
-索引 257 对应的位置仍然只有四个样本。
+- **列索引 256** 有真实样本。五个数 `[5, 5, 5, 5, 0]` 的均值是 4，平方差之和为 `4 × (5 − 4)² + (0 − 4)² = 20`，新状态是 `(4, 20, 5)`。
+- **列索引 257** 只有填充值。这个位置仍然只有四个样本，保留 `(5, 0, 4)`。
 
-这解释了同一个边界条件为什么用了两次。**读取时**，`tl.load` 的掩码防止访问越界地址。**更新时**，
-`tl.where(valid, next, old)` 决定是否接受这个样本。只看加载后的数值，两个零无法区分。
-三项状态必须对应同一批样本，因此三次选择使用完全相同的 `valid`。[基线访存条件][old-mask] · [基线状态更新][old-update]
+代码用一组逐位置的布尔值标记哪些样本有效，这组标记叫**掩码**。
+[读取时][old-mask]，`tl.load` 用它避免越界访问。[更新时][old-update]，`tl.where(有效, 新值, 旧值)` 用它排除补零。
+光看读到的数值，已经分不清这两个零。
 
-### 哪些判断可以消除，哪些条件可以共享
+把各位置的计数相加，前四轮全部有效，第五轮只有 16 个位置有效，合计 `4 × 16 × 64 + 16 = 4112` 个样本。
+若把每轮的所有位置都算进去，就会得到 `5 × 16 × 64 = 5120`，多算了 **1008 个补零**。
 
-基线在循环里逐位置比较 R 轴坐标和上界。多轴归约的 `reduction()` 把各轴掩码广播、相与、变形，
-拼成一段条件表达式。`welford_reduce()` 遍历三个累加器，每次调用 `where_cond` 都把这段表达式写进
-一个 `tl.where`。即使每轮都装满，生成的源码仍包含这些判断。[基线条件构造][old-cond]
+<a id="implementation"></a>
 
-1. **判定整块。** 对长度为已知正整数、参与分块且未跨程序实例切分的 R 轴，Inductor 写出[整除式][condition]。
-   Triton 编译每个调优候选时，用该候选的实际块长逐轴取余。所有 R 轴都满足要求且余数都是 0，
-   [R 轴掩码][mask]就可以写成全真。若也没有其他限制，[状态更新][where]直接接受三个候选值。
-2. **复用条件。** 对有掩码的多轴循环归约，Inductor 把组合条件[写成一个临时变量][setup]。
-   `mean`、`m2`、`weight` 分别用它选择新旧值。下一轮坐标变了，条件也要重算。这个优化不依赖整除判定成功。
+## 原来重复做了什么，PR 怎么改
 
-下面两例都只有 R 轴边界条件。`32 × 512` 按 `32 × 512` 分块时，两轴都整除，直接采用三个新值。
-`16 × 257` 按 `16 × 64` 分块时，最后一轮有越界位置，仍需三次选择。
-沿图中的箭头看，基线把同一表达式写了三遍。尾块路径把结果存入 `valid`，每轮只生成一次，供三项状态共用。
+调用 `torch.compile` 后，PyTorch 的编译器 Inductor 为 NPU 生成 Triton 代码，再由后端编译成在设备上运行的程序（kernel）。
+改动集中在 [`torch_npu/_inductor/codegen/triton.py`][diff]。这一层知道输入的边界和哪些位置还有额外限制，能把轴长和候选块长写进同一条判断。
+[更新统计量的函数][update]拿到的已经是加载后的值，无法单靠数值识别补零。
+
+旧代码先[把两个轴的掩码组合起来][old-cond]，再把同一段表达式分别写进均值、平方差之和和计数的更新。
+即使每块都装满，源码里也有这三次选择。下面用伪代码表示一次循环内的变化，`next` 表示把本轮数据算进去得到的候选状态。
+
+```diff
+- mean   = 选择(组合行列条件(), next.mean,   mean)
+- m2     = 选择(组合行列条件(), next.m2,     m2)
+- weight = 选择(组合行列条件(), next.weight, weight)
++ valid  = 组合行列条件()
++ mean   = 选择(valid, next.mean,   mean)
++ m2     = 选择(valid, next.m2,     m2)
++ weight = 选择(valid, next.weight, weight)
+```
+
+**有尾块时，三份条件变成一份。** 257 列按 64 列分块，三项状态必须接收同一批样本，所以能共用 `valid`。
+下一轮的坐标变了，要重新算。前四轮和第五轮执行同一段循环代码，五轮都保留三次选择。
+
+**全是整块时，三次选择也可以省掉。** 另一组输入的形状是 `(32, 64, 512)`，每个输出要统计 32 行、512 列，实际分块正好是 `32 × 512`。
+行列坐标总是合法，又没有其他限制，每个位置都应该更新。编译后相当于直接执行
+`mean, m2, weight = next.mean, next.m2, next.weight`。
 
 <figure>
   <a href="assets/welford-pr51564/state-updates.svg">
     <img src="assets/welford-pr51564/state-updates.svg"
          alt="基线内联三份条件。全是整块时直接取三个新值。有尾块时每轮一份 valid 供三个 tl.where 共用。">
   </a>
-  <figcaption>图 2　按代入块长后的源码统计每轮的状态选择。图中省略了 tl.where 的新旧值参数，首次采样初始化另算。</figcaption>
+  <figcaption>图 2　只统计决定是否接收样本的选择。首次采样的初始化逻辑保持不变。</figcaption>
 </figure>
 
-**整除判定覆盖整个分块方案。** 257 列用例只有第五轮存在越界位置，前四轮的生成代码也保留了边界判断。
-把前四轮和最后一轮拆开是[后续优化方向](#full-path)。即使 R 轴全部整除，额外的 `_load_mask` 也可能排除部分样本，
-仍须保留状态选择。只有满足[布局要求][guard]的整行条件才可以移到合并之后。
+### 编译器怎么知道每一块都装满
 
-### 哪些判断在设备上真的少了
+当归约轴的长度已知、参与分块且没有分给多个程序实例时，Inductor 写出轴长，把块长留给自动调优器尝试。Triton 编译每个候选方案时，块长已经确定，
+这时就能检查**每个轴的长度能否被该轴的块长整除**。取余在编译时完成，设备每轮无需再算。
 
-源码少写两份条件，设备能省多少，取决于后端编译后还剩哪些操作。性能分支上，8192 列 LayerNorm 的整块读取
-从动态长度拷贝变成固定宽度拷贝，少了三处分支。`var_257` 选中 `16 × 128`，开启和关闭优化时后端都已复用条件，
-后端中间表示 `.ttadapter` 逐字节相同。[选中分块的编译产物](#adapter-diff) · [设备时间](#a5-results)
+| 归约范围 | 每轮处理 | 编译时的判断 | 循环里怎么更新 |
+| --- | --- | --- | --- |
+| `16 × 257` | `16 × 64` | `257 % 64 = 1`，最后一块不满 | 每轮组合一次条件，选择三次 |
+| `32 × 512` | `32 × 512` | 两个轴的余数都是 0 | 直接采用三个新值 |
+| `8192` 列 | `4096` 列 | `8192 % 4096 = 0`，两块都满 | 可去掉列边界比较 |
 
-独立 PR 在 A5 上通过 **15 项回归**。在性能分支上固定分块后，11 例中有 4 例减少边界分支，
-1 例简化有效行数计算，6 例的 `.ttadapter` 逐字节相同。**11 例都未测到可确认的单次 forward 加速。**
+上表只考虑归约轴边界。**整除只能保证坐标在范围内。** 假设一行恰好有 4 个位置，另有条件规定只有前两个有效。
+读到 `[2, 4, 0, 0]` 时，正确均值是 3。删掉这个条件就会算成 1.5。
+所以即使整除，编译器仍要[检查其他掩码](#dsl-guards)。
 
-以 8192 列 LayerNorm 为例，标量处理时间减少 **9.6540 µs**，整核配对节省量为 **−0.1440 µs**，
-95% 置信区间覆盖零。另一次实验同时切换计数方式和统计量合并算法，完整整块路径节省 **19.4045 µs**。
-这部分收益不能单独归给掩码简化。
+<a id="results"></a>
+
+## 结果对吗？运行快了吗？
+
+**独立 PR 的 15 项回归全部通过。** 2026 年 12 月 12 日在 A5 上运行了 6 项掩码规则测试、
+2 项多轴 `var_mean` 测试和 7 项已有 Welford 回归。多轴测试把编译后的方差和均值与 PyTorch 直接执行（eager）的结果对照，
+还检查了生成的源码，确保三项更新使用同一个条件。[测试与复现命令](#regression)
+
+**性能实验测的是另一条分支上这两项优化的增量。** 12 月 14 日，实验在[性能分支][perf-rev]上固定分块和启动参数，
+只切换掩码简化与条件复用。11 个用例的单次前向设备耗时差，95% 置信区间都包含 0。
+这批数据没有显示稳定加速，独立 PR 相对原始基线的耗时差仍未直接测量。
+
+下面两例分别展示了编译和执行如何影响收益。表中箭头从关闭优化指向开启优化，耗时只包含设备运行时间。
+
+| 用例 | 编译后发生了什么 | 单次前向的设备耗时中位数 |
+| --- | --- | --- |
+| 257 列 `var_mean` | 后端本来就会合并三份重复表达式，开关两版的后端中间代码逐字节相同 | 4.8000 → 4.8045 µs |
+| 8192 列 LayerNorm（层归一化） | 每次都读满 4096 列，后端改用固定宽度拷贝，少了 3 处分支 | 373.7580 → 373.9060 µs |
+
+第二例每次用同一份输入分别运行两个版本，用关闭时的耗时减去开启时的耗时，再取 72 组差值的中位数。
+按这种方法计算，标量控制部分节省了 **9.6540 µs**，但数据搬入仍需约 **341 µs**。
+设备可以一边搬数据一边做标量计算，省下来的工作可能与搬运重叠。整个 kernel 的配对节省量为
+**−0.1440 µs**，95% 置信区间为 **[−0.5540, +0.3130] µs**，无法确认整体变快或变慢。
+
+另一次实验还改了计数和统计量合并方式，8192 列用例节省了 [19.4045 µs](#full-path)。
+这个数字属于多项改动的合计效果。性能实验中还有一例 [8191 列的精度例外](#accuracy)，该例保留计时结果，未计为精度通过。
+
+---
+
+需要复核实现时，可从[代码改动](#code)和[完整生成代码](#dsl-diff)开始。
+核对实验可看[独立 PR 回归](#regression)、[11 例耗时](#a5-results)、[后端代码](#adapter-diff)和[实验设置](#a5-comparison)。
+
+<a id="code"></a>
+
+## 附录一　从 PR 找到生成的代码
+
+[独立提交 `7880f4412e`][commit] 基于 [`530ca48d9d`][base]，只改了三个文件。
+[`triton.py`][mask] 负责生成代码，[`test_reduction_mask_codegen.py`][rules] 验证生成规则，
+[`test_var_mean.py`][var-test] 验证设备输出和生成代码。两项改动分别来自 [PR 51190][parent] 的
+[整除判定][proof-origin]和[条件复用][where-origin]。原 PR 中的分块中心矩和循环展开没有随之引入。
+
+<a id="dsl-numels"></a>
+
+### 第一步　让编译器针对每个候选块长做判断
+
+[`_welford_full_tiles_condition()`][condition] 只处理开启掩码优化的循环 Welford。
+归约轴都要参与分块，长度是已知的正整数，且没有跨多个程序实例切分。
+如果一根轴分给多个实例，即使全长整除，也无法保证各自的[分片上界][upper]刚好对齐。
+任何一项不满足，函数都返回 `None`，沿用原有保护。一次处理完整归约的 [persistent 路径][persistent] 有自己的规则。
+
+能生成条件时，[`codegen_static_numels()`][numels] 把已知轴长写进函数体，例如 `r1_numel = 257`。
+`R1BLOCK_SUB` 仍是调优器提供的编译期常量（`tl.constexpr`）。此时生成器手里是一段表达式，
+还不知道它是真是假，不能在 [`filter_masks()`][filter] 里提前删掉掩码。
+
+<details markdown="1">
+<summary>展开看整块判定的实现和逐轴取余的反例</summary>
+
+```python
+    def _welford_full_tiles_condition(self) -> str | None:
+        if not self.optimize_mask or self.persistent_reduction:
+            return None
+        reduction = self.find_reduction_node()
+        if not is_welford_reduction(getattr(reduction, "reduction_type", "")):
+            return None
+
+        checks = []
+        for symbol in self.reduction_axis_list():
+            axis = self.range_tree_nodes[symbol]
+            length = V.graph.sizevars.simplify(axis.length)
+            if (
+                not axis.is_tiling_axis
+                or axis.is_split_axis
+                or not isinstance(length, (int, sympy.Integer))
+                or length <= 0
+            ):
+                return None
+            checks.append(f"{length} % {axis.name.upper()}BLOCK_SUB == 0")
+        # Every R axis must divide exactly by the actual constexpr autotune tile.
+        return " and ".join(checks) or None
+```
+
+对于长度 `L`、块宽 `B` 的轴，若 `L = q × B`，最后一个块的最大索引为
+`(q − 1) × B + (B − 1) = L − 1`。各轴都满足这个式子，整块内每一个坐标才都合法。
+
+用规则测试里的 `32 × 3136` 代入两组示例分块，可以看出为什么必须逐轴取余。
+
+| `R2BLOCK_SUB × R1BLOCK_SUB` | 逐轴判断 | 实际覆盖 |
+| --- | --- | --- |
+| `16 × 64` | `32 % 16 = 0`，`3136 % 64 = 0` | `2 × 49` 个整块，全部坐标有效。 |
+| `16 × 128` | `32 % 16 = 0`，`3136 % 128 = 64` | `2 × 25` 个块，每组最后一块只有 64 列有效。 |
+
+第二组若只看元素总数，`(32 × 3136) ÷ (16 × 128) = 49`，恰好是整数。
+嵌套循环实际访问 50 个块。按总数判断会误删两个尾块的保护。
+
+<p>外层循环每次固定 16 行，内层循环从第 0 列重新开始。两组各有一个只装了 64 列的尾块，
+  它们分属不同的外层迭代。一次内层迭代不能用下一组的有效列填满当前组的空位。</p>
+  <a href="assets/welford-pr51564/axis-tiles.svg">
+    <img src="assets/welford-pr51564/axis-tiles.svg"
+         alt="两组各 16 行。块宽 64 时每组有 49 个整块，块宽 128 时每组有 24 个整块和 1 个尾块。">
+  </a>
+
+</details>
+
+<a id="dsl-load"></a>
+
+### 第二步　用同一个判断保护读取和更新
+
+[`_codegen_mask()`][mask] 给每个归约轴和它的方向别名（如 `r1_1`）写入同一条整除条件。
+整除时用 `tl.full(axis.shape, True, tl.int1)` 保留原形状，后面才能按行列广播。
+否则仍然比较坐标和上界。`tl.load` 的地址和填充值都不变。
+
+<a id="dsl-valid"></a>
+
+对仍有掩码的多轴循环，[`reduction()`][collect] 收集条件，[`mask_step`][setup] 给中间结果命名。
+在 257 列用例中，两份掩码的形状是 `[16, 1]` 和 `[1, 64]`。
+[相与、广播、展平][layout]后，`tmp2_valid` 就有 1024 个布尔值，与这轮的 1024 个位置一一对应。
+生成器在[本轮更新前][emit]插入这段计算。
+
+<a id="dsl-update"></a>
+
+[`where_cond`][where] 决定是否接受新状态。以修改后的均值为例，生成的这一行保留了两种可能。
+
+```python
+                tmp2_mean = tmp2_mean_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
+```
+
+代入 `16 × 64` 后走 `else`，`m2` 和 `weight` 也用同一个 `tmp2_valid`。
+另外两条 `tl.where(tmp2_weight == 0, ...)` 处理第一次采样，决定如何初始化候选值。
+它们和“这次样本是否有效”是两个问题，PR 只简化后者。
+
+<a id="dsl-full"></a>
+
+<details markdown="1">
+<summary>展开对照 512 列的整块路径</summary>
+
+```python
+                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
+```
+
+当次分块为 `32 × 512`，两个余数都是 0。编译器选择 `tmp2_mean_next`，生成 `tmp2_valid` 的代码随之消失。
+
+```diff
+--- master/var-512.py
++++ mask/var-512.py
+@@ -81,3 +81,5 @@
+ def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel, r1_numel, X0BLOCK, R2BLOCK_SUB : tl.constexpr, R1BLOCK_SUB : tl.constexpr):
++    r2_numel = 32
++    r1_numel = 512
+     x0_offset = tl.program_id(0) * X0BLOCK
+     base_r2= tl.arange(0, R2BLOCK_SUB)
+@@ -91,15 +93,25 @@
+         for loop_r2 in range(loops_r2):
+             r2 = (loop_r2 * R2BLOCK_SUB) + base_r2[:,None]
+-            r2_mask = r2 < r2_numel
++            r2_mask = tl.full(r2.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r2 < r2_numel
+             for loop_r1 in range(loops_r1):
+                 r1 = (loop_r1 * R1BLOCK_SUB) + base_r1[None,:]
+-                r1_mask = r1 < r1_numel
++                r1_mask = tl.full(r1.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r1 < r1_numel
+                 tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask, other=0.0)
+                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
++                if not (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0):
++                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
++                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
++                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
++                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
++                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
++                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
++                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
++                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
+                 tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
+                 tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
+                 tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
+-                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
+-                tmp2_m2 = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_m2_next, tmp2_m2)
+-                tmp2_weight = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_weight_next, tmp2_weight)
++                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
++                tmp2_m2 = tmp2_m2_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
++                tmp2_weight = tmp2_weight_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
+         tmp3, tmp4, tmp5 = triton_helpers.welford(tmp2_mean, tmp2_m2, tmp2_weight, 0)
+```
+
+</details>
+
+<a id="dsl-guards"></a>
+
+### 第三步　检查是否还有别的条件
+
+[`reduction()`][guard] 在去掉三次选择前会区分逐元素限制和整行限制。
+如果一行中的样本要么全有效、要么全无效，就有机会把行条件移到[统计量合并之后][finalize]。
+
+| 剩余条件 | PR 的处理 | 理由 |
+| --- | --- | --- |
+| 仅有 R 轴边界 | 全部 R 轴整除时直接更新三个状态 | 每个位置都贡献有效样本。 |
+| 还含纯外轴掩码 | 仅限连续多轴 `welford_reduce` 且无需重排，整块时合并后只将无效行的三项结果置零 | 同一行内所有样本的有效性一致。 |
+| 有额外 `_load_mask` | 状态更新继续使用完整条件 | 有效的轴坐标也可能落在填充区，或不满足间接索引约束。 |
+| 外轴掩码需要跟随数据重排，或归约轴分散 | 保留循环内选择，必要时对条件做相同的 `permute` | 当前规则只能在已证明的行布局上后移条件。 |
+
+这里的连续性检查关注归约轴在访问顺序中是否相邻。即使输入张量本身连续，归约维度也可能隔着输出维。
+合并已有统计量的 `welford_combine` 不走外轴条件后移。后移只处理统计结果，输入读取和输出写回
+各自仍须满足地址边界。[布局判断][contiguous]、[访存掩码][indexing]
+
+257 列的例子中，外层循环用 `min(x0_offset + X0BLOCK, x0_numel)` 限定了输出范围，没有单独的 `x0_mask`。
+下面用另一组代码展示行掩码保留的位置。
+
+<details markdown="1">
+<summary>补充 DSL · 有 x0_mask 时，行条件在哪里生效？</summary>
+
+这里用[性能分支][perf-rev]的 `var_512` 对照掩码位置。该分支的 `on` 版本选中 `16 × 256`，
+与独立 PR 的 `32 × 512` 分开看。第 107 行的读取仍有 `x0_mask`。
+
+```python
+                tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask & x0_mask, other=0.0)
+```
+
+第 147–150 行在合并后处理行条件，写回时仍把它传给 `tl.store`。
+
+```python
+        tmp1 = tl.where((x0_mask), tmp2.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp2.reshape([X0BLOCK_SUB, 1, 1])
+        tmp5 = tl.where((x0_mask), tmp3.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp3.reshape([X0BLOCK_SUB, 1, 1])
+        tmp6 = tl.where((x0_mask), tmp4.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp4.reshape([X0BLOCK_SUB, 1, 1])
+        tl.store(out_ptr0 + (x0 + tl.arange(0, 1)), tmp1, x0_mask)
+```
+
+这几行展示行保护出现的位置。本次 `X0BLOCK_SUB=1`，64 行可以整除，`x0_mask` 最终为真。
+`off_mask` 也保留了外层行条件处理。这个例子没有单独测量行掩码后移的耗时。
+
+</details>
 
 <a id="dsl-diff"></a>
 <a id="dsl-tail"></a>
 
-## 257 列 var_mean 的完整 kernel DSL 对照
+### 257 列用例的完整 Triton 源码对照
 
-以 `torch.var_mean(x, dim=(0, 2), correction=0)` 为例，从读取输入跟到写出均值和方差。
-连续 FP32 输入形状为 `(16, 8, 257)`，每个输出统计 `16 × 257 = 4112` 个样本。
-A5 上两版都只生成一个 `triton_red_fused_var_mean_0`。PR 选中 `R2BLOCK_SUB=16`、`R1BLOCK_SUB=64`，
-列方向要走五轮，正好能看到尾块保护和条件复用。
-
-**读这段代码时，先找到 `tmp0 = tl.load`，再看它后面的三项状态更新。** 修改前，三条状态选择
-各自把同一段 328 个字符的表达式写进 `tl.where` 的首参数。修改后，三个状态都引用本轮的 `tmp2_valid`。
-加载地址、候选状态的计算、循环后的合并以及两个输出的写回都相同。
-
-行号沿用 A5 采集的两份 `var-257.py`。修改前为 `c3e87d8f2a`，修改后为 `66509503e5`，
-代码生成器分别与独立 PR 的基线和最终提交一致。[采集版本与分块记录](#regression)
-这里的 `16 × 64` 用于解释生成代码。后文[性能分支的同形状用例](#adapter-diff)选中 `16 × 128`，
-前后两份 `.ttadapter` 逐字节相同。源码中表达式从三份变成一份，不能直接换算成设备耗时。
+两版都只生成一个 `triton_red_fused_var_mean_0`。表中行号对应 A5 采集的 `var-257.py`。
+沿着 `tmp0` 读入、`tmp2_valid` 判断、`tmp2_mean` 更新这三处，就能看到变化。
+[采集版本和分块](#regression)
 
 | 读取顺序 | 修改前 | 修改后 | 对照要点 |
 | --- | ---: | ---: | --- |
@@ -118,10 +357,8 @@ A5 上两版都只生成一个 `triton_red_fused_var_mean_0`。PR 选中 `R2BLOC
 | [候选状态与选择](#dsl-update) | 99–104 | 111–116 | 保留首次采样处理，三项更新共用条件 |
 | [统计量合并与写回](#dsl-store) | 105–113 | 117–125 | 分别写出均值和方差 |
 
-### 完整差异
-
-下方从 `async_compile.triton` 的入口一直到调用结束。`-` 只属于修改前，`+` 只属于修改后，
-其余行两版共用。所有长行保留生成时的格式，可横向滚动。[单独复制两版源码](#dsl-source) · [逐项解读](#dsl-numels)
+<details markdown="1">
+<summary>展开完整差异，含编译入口与调用参数</summary>
 
 ```diff
 --- master/var-257.py
@@ -202,6 +439,8 @@ A5 上两版都只生成一个 `triton_red_fused_var_mean_0`。PR 选中 `R2BLOC
          tl.store(out_ptr2 + (x0 + tl.arange(0, 1)), tmp9, None)
  ''', device_str='npu')
 ```
+
+</details>
 
 <a id="dsl-source"></a>
 
@@ -343,371 +582,11 @@ def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel,
 
 </details>
 
-展开任一版本可看到传给 `async_compile.triton` 的完整 DSL，从 `import triton` 到第二次 `tl.store`。
-下文逐项对照同一个 kernel。另用 [512 列整块](#dsl-full)解释编译器何时能消掉三次状态选择。
-
-<a id="implementation"></a>
-
-## PR 改了哪些文件
-
-PR 从 Ascend/pytorch 的 [`530ca48d9d`][base] 出发，在 `perf/inductor-reduction-mask-where` 分支
-用[一个提交 `7880f4412e`][commit] 修改 3 个文件，新增 194 行，删除 40 行。[完整差异][diff]
-
-| 文件 | 变更 | 为什么改在这里 |
-| --- | ---: | --- |
-| [`torch_npu/_inductor/codegen/triton.py`][mask] | +115 / −40 | 这一层同时知道归约轴、分块参数和掩码来源，可以决定哪些比较可省、哪些条件可共享。 |
-| [`test/_inductor/test_reduction_mask_codegen.py`][rules] | +44 | 直接构造轴和 kernel，覆盖调优器在设备上未必会选到的边界组合。 |
-| [`test/_inductor/test_var_mean.py`][var-test] | +35 | 在 A5 上同时检查方差、均值和生成代码，防止数值正确但条件又被重复展开。 |
-
-这两处修改提取自 [PR 51190][parent] 的[整除判定][proof-origin]和[条件复用][where-origin]。
-独立 PR 沿用 master 的逐位置计数、统计量合并与分块选择，未引入原 PR 中的分块中心矩和循环展开。
-[PR 50781 的分析][old]使用了更早的基线。同一批改动中的行级算术外提见 [PR 51565][rsqrt]。
-
-### 为什么改在 Inductor 的代码生成层
-
-`triton_helpers.welford_reduce` 收到的是已经加载的数值，无法从一个零反推出这个位置是否合法。
-Inductor 生成代码时既知道各轴的索引范围，也知道掩码来自归约轴、外层行还是额外的载入条件。
-因此它能在[生成轴掩码][mask]和[生成状态选择][where]时使用同一条[整除式][condition]，
-同时单独核对每处还需要哪些保护。具体块长由 Triton 编译每个候选时代入。
-
-## 从 DSL 看 `triton.py` 的改动
-
-<a id="dsl-numels"></a>
-
-### 1. 固定轴长，把块长留给调优器
-
-**修改前 81–86 行，修改后 81–88 行。** 函数签名保留 `r2_numel` 和 `r1_numel`。
-基线在循环次数公式中直接使用传入值，PR 在函数体开头把它们写成已知长度。
-
-```diff
- def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel, r1_numel, X0BLOCK, R2BLOCK_SUB : tl.constexpr, R1BLOCK_SUB : tl.constexpr):
-+    r2_numel = 16
-+    r1_numel = 257
-     x0_offset = tl.program_id(0) * X0BLOCK
-     base_r2= tl.arange(0, R2BLOCK_SUB)
-     loops_r2 = (r2_numel + R2BLOCK_SUB - 1) // R2BLOCK_SUB
-     base_r1= tl.arange(0, R1BLOCK_SUB)
-     loops_r1 = (r1_numel + R1BLOCK_SUB - 1) // R1BLOCK_SUB
-```
-
-代入选中的分块，`loops_r2 = (16 + 16 - 1) // 16 = 1`，`loops_r1 = (257 + 64 - 1) // 64 = 5`。
-签名里的 `R1BLOCK_SUB : tl.constexpr` 仍由候选指定。如果把块长也写成 257，列循环就只走一轮，
-后面的整除判断也永远为真。[`codegen_static_numels()`][numels] 因此只给原本无需循环的轴同时写入轴长和块长。
-
-原有 `_has_constant_axis_mask` 处理 persistent 归约，也就是在一个块内完成归约的路径。
-循环归约可以沿同一根轴走多轮，轴长与单轮处理的长度可以不同。PR 在 `NPUIndexTritonKernel`
-新增 `_welford_full_tiles_condition()`，给循环 Welford 单独生成判断。[已有规则][persistent]、[新增函数][condition]
-
-```python
-    def _welford_full_tiles_condition(self) -> str | None:
-        if not self.optimize_mask or self.persistent_reduction:
-            return None
-        reduction = self.find_reduction_node()
-        if not is_welford_reduction(getattr(reduction, "reduction_type", "")):
-            return None
-
-        checks = []
-        for symbol in self.reduction_axis_list():
-            axis = self.range_tree_nodes[symbol]
-            length = V.graph.sizevars.simplify(axis.length)
-            if (
-                not axis.is_tiling_axis
-                or axis.is_split_axis
-                or not isinstance(length, (int, sympy.Integer))
-                or length <= 0
-            ):
-                return None
-            checks.append(f"{length} % {axis.name.upper()}BLOCK_SUB == 0")
-        # Every R axis must divide exactly by the actual constexpr autotune tile.
-        return " and ".join(checks) or None
-```
-
-**Inductor 生成源码时**，先确认已启用 `optimize_mask`，且走循环 Welford 路径。
-每条 R 轴都要参与分块、长度为静态正整数，且没有跨 program（独立的 kernel 执行实例）切分。
-任一条件不满足就返回 `None`。
-条件满足时，生成器得到一段非空的表达式字符串，`if full_tiles:` 检查的是这段字符串能否写入源码。
-
-**Triton 编译每组调优候选时**，候选指定的实际块长 `BLOCK_SUB` 已是编译期常量，才算出整除式的真假。
-例如对 257 列输入，生成器可以写出整除式。选中 `R1BLOCK_SUB = 64` 时，`257 % 64 = 1`，
-编译器会保留尾块路径。整除判断本身不需要在设备循环中反复执行。
-如果生成源码时就在 [`filter_masks()`][filter] 中无条件删掉 R 掩码，同一份源码下的非整除候选就会失去尾块保护。
-
-对于长度 `L`、块宽 `B` 的轴，若 `L = q × B`，最后一个块的最大索引为
-`(q − 1) × B + (B − 1) = L − 1`。各轴都满足这个式子，整块内每一个坐标才都合法。
-如果一条 R 轴还拆给多个 program，局部上界还要考虑分片起点和长度，
-全轴整除不足以推出每片都整除。[循环次数][loops]、[分片上界][upper]
-
-用规则测试里的 `32 × 3136` 代入两组示例分块，可以看出为什么必须逐轴取余。
-
-| `R2BLOCK_SUB × R1BLOCK_SUB` | 逐轴判断 | 实际覆盖 |
-| --- | --- | --- |
-| `16 × 64` | `32 % 16 = 0`，`3136 % 64 = 0` | `2 × 49` 个整块，全部坐标有效。 |
-| `16 × 128` | `32 % 16 = 0`，`3136 % 128 = 64` | `2 × 25` 个块，每组最后一块只有 64 列有效。 |
-
-第二组若只看元素总数，`(32 × 3136) ÷ (16 × 128) = 49`，恰好是整数。
-嵌套循环实际访问 50 个块。按总数判断会误删两个尾块的保护。
-
-<details>
-  <summary>展开看分块图 · 为什么两个半块不能合成一个整块？</summary>
-  <p>外层循环每次固定 16 行，内层循环从第 0 列重新开始。两组各有一个只装了 64 列的尾块，
-  它们分属不同的外层迭代。一次内层迭代不能用下一组的有效列填满当前组的空位。</p>
-  <a href="assets/welford-pr51564/axis-tiles.svg">
-    <img src="assets/welford-pr51564/axis-tiles.svg"
-         alt="两组各 16 行。块宽 64 时每组有 49 个整块，块宽 128 时每组有 24 个整块和 1 个尾块。">
-  </a>
-</details>
-
-<a id="dsl-load"></a>
-
-### 2. 改变轴掩码的生成方式，保留读取地址
-
-**修改前 91–98 行，修改后 93–100 行。** 对照两个嵌套循环。`r2_mask` 在外层生成，
-`r1_mask` 在内层生成。PR 让两个掩码使用同一条整除式，`tl.load` 仍然接收 `r1_mask & r2_mask`。
-
-```diff
-         for loop_r2 in range(loops_r2):
-             r2 = (loop_r2 * R2BLOCK_SUB) + base_r2[:,None]
--            r2_mask = r2 < r2_numel
-+            r2_mask = tl.full(r2.shape, True, tl.int1) if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else r2 < r2_numel
-             for loop_r1 in range(loops_r1):
-                 r1 = (loop_r1 * R1BLOCK_SUB) + base_r1[None,:]
--                r1_mask = r1 < r1_numel
-+                r1_mask = tl.full(r1.shape, True, tl.int1) if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else r1 < r1_numel
-                 tmp0 = tl.load(in_ptr0 + (r1 + 257*x0 + 2056*r2), r1_mask & r2_mask, other=0.0)
-                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
-```
-
-在这个例子里，`16 % 16 == 0` 成立，`257 % 64 == 0` 不成立。两项合取为假，两个掩码都取
-`else` 后的比较式。第五轮的 `r1` 覆盖 256 到 319，只有 256 小于 `r1_numel`。
-此时 `tmp0` 每行的第一个位置从输入读取，剩下 63 个位置由 `other=0.0` 补零。[回看两个零的区别](#design)
-
-地址中的 `x0` 是保留的输出维。输入步长（stride）为 `(2056, 257, 1)`，所以固定一个 `x0`，
-每增加一行 `r2` 就跨过 `2056` 个元素。PR 未改变地址计算或 `tmp0` 到 `tmp1` 的变形。
-
-`IterationRangesEntryNPUIndex._codegen_mask()` 遍历轴名和 `var_directions` 中的方向别名。
-同一坐标参与不同方向的广播时会有 `r1`、`r1_1` 等名字，所有别名都要执行相同的判断。
-PR 也把已有的静态向量外轴规则应用到它的别名。[掩码生成][mask]
-
-整除时，`tl.full(r1.shape, True, tl.int1)` 仍保留轴的形状。例如上面 `r2` 的形状为 `[16, 1]`，
-`r1` 的形状为 `[1, 64]`。相与后有 `16 × 64` 个位置。若只把 `r1_mask` 换成标量 `True`，
-与 `[16, 1]` 的行条件相与就只剩 16 个位置，无法按数据布局直接展平成 1024 个位置。
-
-<a id="dsl-valid"></a>
-
-### 3. 把三次内联的有效性条件提取到当前循环
-
-**修改前 102–104 行。** 先看均值这一行。`tl.where` 的第一个参数从 `tl.reshape` 开始，
-一直到 `tmp2_mean_next` 前面才结束。接下来更新 `m2` 和 `weight` 时，基线把这段表达式又写了两遍。
-
-```python
-                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
-```
-
-**修改后 100–111 行。** 同一段操作放在 `tmp1` 生成之后、调用 `welford_reduce` 之前。
-`if not` 里的判断只依赖轴长和编译期块长。257 列不能整除，因而保留以下掩码计算。
-
-```diff
-                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
-+                if not (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0):
-+                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
-+                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
-+                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
-+                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
-+                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
-+                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
-+                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
-+                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
-+                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
-                 tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
-```
-
-`tmp2_valid_r2` 和 `tmp2_valid_r1` 分别恢复为 `[16, 1]` 和 `[1, 64]`，按位相与并广播后得到 `[16, 64]`。
-最后一次 `tl.reshape` 把它展平成与 `tmp1` 一一对应的 1024 个布尔值。`tmp2_valid` 的缩进与循环层级很重要。
-**复用发生在同一轮的三个状态之间。** 下一轮 `r1` 改变，`tmp2_valid` 必须跟着重算。
-
-`reduction()` 先收集轴掩码和额外的 `_load_mask`。对于有掩码的多轴循环 Welford，
-PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回生成的变量名。
-其他路径继续返回表达式。用 `result_var` 作为前缀，能区分同一 kernel 中的不同归约。
-[收集掩码][collect]、[创建临时变量][setup]
-
-```python
-        def mask_step(name, expr):
-            if mask_setup is None:
-                return expr
-            var = f"{result_var}_{name}"
-            mask_setup.writeline(f"{var} = {expr}")
-            return var
-```
-
-生成器把每个轴的掩码恢复成对应的广播方向，逐元素相与，再按数据的排列顺序变形。
-遇到额外的载入条件，最后再把它合入掩码。`str(var).startswith("r")` 和 `map(str, masks)`
-让生成器在判断名字和拼接源码时也能处理编译器临时变量。归约后的结果继续携带外轴掩码。
-[掩码变形][layout]、[结果掩码][result-masks]
-
-能否跳过掩码计算取决于所有剩余条件。生成器在调用 `welford_reduce()` 前才插入
-`mask_setup`。可做整块特化时，代码放在 `if not (整除条件)` 内。需要掩码时，在当前循环中构造一次，
-下一轮随索引重新计算。[插入位置][emit]
-
-```python
-                if mask_setup:
-                    if full_tiles:
-                        self.compute.writeline(f"if not ({full_tiles}):")
-                    with self.compute.indent(int(bool(full_tiles))):
-                        self.compute.splice(mask_setup)
-```
-
-<a id="dsl-update"></a>
-
-### 4. 区分首次采样和本轮是否有效
-
-**修改前 99–104 行，修改后 111–116 行。** 下方按 `16 × 64` 代入整除式，只列出这组块长选择的分支。
-为便于对齐，用 `tl.reshape(…)` 表示[上面那段完整的 328 字符表达式](#dsl-valid)。
-
-```diff
-  tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
-  tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
-  tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
-- tmp2_mean = tl.where(tl.reshape(…), tmp2_mean_next, tmp2_mean)
-- tmp2_m2 = tl.where(tl.reshape(…), tmp2_m2_next, tmp2_m2)
-- tmp2_weight = tl.where(tl.reshape(…), tmp2_weight_next, tmp2_weight)
-+ tmp2_mean = tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-+ tmp2_m2 = tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
-+ tmp2_weight = tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
-```
-
-前两条 `tl.where(tmp2_weight == 0, ...)` 处理首次采样。它们只修正候选均值和候选中心平方和，
-两版都保留。后面三条根据本轮的有效性选择新旧状态。PR 将首参数换成 `tmp2_valid`，
-仍分别选择均值、中心平方和与计数。
-
-回到[图 1](#design) 中第五轮的两个零。假设前四轮各读到 5，进入本轮时两个位置的状态都是 `(5, 0, 4)`。
-此时 `tmp2_weight == 0` 为假，两个位置算出的候选状态相同。顺着三条 `tl.where` 读下去，区别出现在第一个参数 `tmp2_valid`。
-
-| `r1` | `tmp1` 的来源 | `tmp2_valid` | 选择的分支 | 更新后的 `(mean, m2, weight)` |
-| ---: | --- | --- | --- | --- |
-| 256 | 输入中的 0 | `True` | `*_next` | `(4, 20, 5)` |
-| 257 | `other=0.0` | `False` | 旧状态 | `(5, 0, 4)` |
-
-每个输出有 1024 个 lane，前四轮都接受样本。第五轮每行只有列索引 256 有效。
-因此 16 个 lane 的计数为 5，1008 个 lane 的计数为 4，
-合计 `16 × 5 + 1008 × 4 = 4112`，正好等于 `16 × 257`。若把补零也纳入统计，计数会变成 5120。
-
-**原始 DSL 中的分支。** 修改后第 114 行同时提供直接赋值和带掩码的选择。257 列用例取 `else` 分支。
-
-```python
-                tmp2_mean = tmp2_mean_next if (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-```
-
-以下是 `where_cond` 的实际差异。`tval` 是候选新状态，`fval` 是进入本轮时的旧状态。[状态选择][where]
-
-```diff
--            return TritonKernelOverrides.where(cond, tval, fval)
-+            masked = TritonKernelOverrides.where(cond, tval, fval)
-+            if full_tiles:
-+                return f"{tval} if ({full_tiles}) else {masked}"
-+            return masked
-```
-
-<a id="dsl-full"></a>
-
-#### 对照 512 列整块，为什么能直接使用 `*_next`
-
-再看独立 PR 的另一例，输入为 `(32, 64, 512)`，归约轴按 `32 × 512` 分块。`512 % 512 == 0` 和 `32 % 32 == 0` 同时成立。
-代入块长后，读取地址和 `tl.load` 的参数保持原样，两个轴掩码变成全真。下面仍用 `tl.reshape(…)` 代指基线内联条件。
-
-```diff
-- r2_mask = r2 < r2_numel
-+ r2_mask = tl.full(r2.shape, True, tl.int1)
-- r1_mask = r1 < r1_numel
-+ r1_mask = tl.full(r1.shape, True, tl.int1)
-  tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask, other=0.0)
-
-- tmp2_mean = tl.where(tl.reshape(…), tmp2_mean_next, tmp2_mean)
-- tmp2_m2 = tl.where(tl.reshape(…), tmp2_m2_next, tmp2_m2)
-- tmp2_weight = tl.where(tl.reshape(…), tmp2_weight_next, tmp2_weight)
-+ tmp2_mean = tmp2_mean_next
-+ tmp2_m2 = tmp2_m2_next
-+ tmp2_weight = tmp2_weight_next
-```
-
-与 257 列的第 114 行对照，生成器只更换了整除式里的两个轴长。
-
-```python
-                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-```
-
-代入本次块长，`if` 条件为真，取 `tmp2_mean_next`。第 101 行的 `if not (...)` 条件为假，
-构造 `tmp2_valid` 的整段代码也随之跳过。`m2`、`weight` 同理。
-
-<details markdown="1">
-<summary>展开 512 列用例的原始 DSL 差异 · 修改前第 81–105 行，修改后第 81–117 行</summary>
-
-```diff
---- master/var-512.py
-+++ mask/var-512.py
-@@ -81,3 +81,5 @@
- def triton_red_fused_var_mean_0(in_ptr0, out_ptr0, out_ptr2, x0_numel, r2_numel, r1_numel, X0BLOCK, R2BLOCK_SUB : tl.constexpr, R1BLOCK_SUB : tl.constexpr):
-+    r2_numel = 32
-+    r1_numel = 512
-     x0_offset = tl.program_id(0) * X0BLOCK
-     base_r2= tl.arange(0, R2BLOCK_SUB)
-@@ -91,15 +93,25 @@
-         for loop_r2 in range(loops_r2):
-             r2 = (loop_r2 * R2BLOCK_SUB) + base_r2[:,None]
--            r2_mask = r2 < r2_numel
-+            r2_mask = tl.full(r2.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r2 < r2_numel
-             for loop_r1 in range(loops_r1):
-                 r1 = (loop_r1 * R1BLOCK_SUB) + base_r1[None,:]
--                r1_mask = r1 < r1_numel
-+                r1_mask = tl.full(r1.shape, True, tl.int1) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else r1 < r1_numel
-                 tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask, other=0.0)
-                 tmp1 = tl.reshape(tmp0, [R2BLOCK_SUB* R1BLOCK_SUB])
-+                if not (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0):
-+                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
-+                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
-+                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
-+                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
-+                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
-+                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
-+                    tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
-+                    tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
-+                    tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
-                 tmp2_mean_next, tmp2_m2_next, tmp2_weight_next = triton_helpers.welford_reduce(tmp1, tmp2_mean, tmp2_m2, tmp2_weight, False)
-                 tmp2_mean_next = tl.where(tmp2_weight == 0, tmp1, tmp2_mean_next)
-                 tmp2_m2_next = tl.where(tmp2_weight == 0, 0.0, tmp2_m2_next)
--                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
--                tmp2_m2 = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_m2_next, tmp2_m2)
--                tmp2_weight = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_weight_next, tmp2_weight)
-+                tmp2_mean = tmp2_mean_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-+                tmp2_m2 = tmp2_m2_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
-+                tmp2_weight = tmp2_weight_next if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
-         tmp3, tmp4, tmp5 = triton_helpers.welford(tmp2_mean, tmp2_m2, tmp2_weight, 0)
-```
-
-</details>
-
 <a id="dsl-store"></a>
 
-### 5. 从合并结果跟到两个输出
-
-**修改前 105–112 行，修改后 117–124 行，逐行相同。** 这里已经退出两个归约循环。
-PR 改变了循环内判断样本是否有效的方式。循环结束后，两版仍用 `triton_helpers.welford` 合并各位置的状态。
-
-```python
-        tmp3, tmp4, tmp5 = triton_helpers.welford(tmp2_mean, tmp2_m2, tmp2_weight, 0)
-        tmp2 = triton_helpers.promote_to_tensor(tmp3)
-        tmp6 = triton_helpers.promote_to_tensor(tmp4)
-        tmp7 = triton_helpers.promote_to_tensor(tmp5)
-        tl.store(out_ptr0 + (x0 + tl.arange(0, 1)), tmp2, None)
-        tmp8 = tl.full([1], 4112.0, tl.float32)
-        tmp9 = (tmp6 / tmp8)
-        tl.store(out_ptr2 + (x0 + tl.arange(0, 1)), tmp9, None)
-```
-
-`tmp3` 是合并后的均值，经 `tmp2` 写入 `out_ptr0`。`tmp4` 是合并后的中心平方和，经 `tmp6` 除以
-`4112.0` 得到方差，再经 `tmp9` 写入 `out_ptr2`。`tmp5` 是合并后的计数。这里 `correction=0`，
-有效样本数由输入形状确定，因此除数直接写成 `16 × 257 = 4112`。若尾块补零误入统计，均值和中心平方和都可能出错。
-
-**写入顺序和返回顺序如何对应？** 两版的外层 Python 调用也相同，修改前在 139–141 行，修改后在 151–153 行。
+**怎样读最后两次写回？** 两版在循环结束后都调用 `triton_helpers.welford` 合并统计量。
+`out_ptr0` 先写均值，`out_ptr2` 再写 `m2 / 4112`。外层调用把两块输出缓冲区换序返回，
+所以调用者拿到的仍然是 `(方差, 均值)`。
 
 ```python
             triton_red_fused_var_mean_0.run(arg0_1, buf0, buf3, 8, 16, 257, stream=raw_stream0)
@@ -715,104 +594,21 @@ PR 改变了循环内判断样本是否有效的方式。循环结束后，两�
         return (buf3, buf0, )
 ```
 
-对照第 81 行的函数签名，`buf0` 对应 `out_ptr0`，`buf3` 对应 `out_ptr2`。返回 `(buf3, buf0)` 正好是 `(方差, 均值)`。
-
-<a id="dsl-guards"></a>
-
-### 6. 整除以后，哪些掩码仍要保留
-
-**先看完整 kernel 中的行边界。** 修改前第 87 行和修改后第 89 行相同。
-
-```python
-    for x0 in range(x0_offset, min(x0_offset + X0BLOCK, x0_numel)):
-```
-
-`min(..., x0_numel)` 已经把外层循环限制在有效输出行内。两版的 `tl.load` 都只合并 `r1_mask & r2_mask`，
-两次写回的掩码参数都是 `None`。这个用例没有独立的 `x0_mask`，因此不能用它证明外层行掩码已经后移。
-
-即使能把 R 轴的比较折叠为真，`reduction()` 还要检查剩余条件，才能让 `where_cond` 直接采用新值。
-PR 给内部的 `welford_reduce()` 传入 `full_tiles` 和 `outer_mask`，把整行条件放到循环结束、
-统计量合并并恢复形状之后处理。[条件判断][guard]、[结果处理][finalize]
-
-| 剩余条件 | PR 的处理 | 理由 |
-| --- | --- | --- |
-| 仅有 R 轴边界 | 全部 R 轴整除时直接更新三个状态 | 每个位置都贡献有效样本。 |
-| 还含纯外轴掩码 | 仅限连续多轴 `welford_reduce` 且无需重排，整块时合并后只将无效行的三项结果置零 | 同一行内所有样本的有效性一致。 |
-| 有额外 `_load_mask` | 状态更新继续使用完整条件 | 有效的轴坐标也可能落在填充区，或不满足间接索引约束。 |
-| 外轴掩码需要跟随数据重排，或归约轴分散 | 保留循环内选择，必要时对条件做相同的 `permute` | 当前规则只能在已证明的行布局上后移条件。 |
-
-这里的连续性检查关注归约轴在访问顺序中是否相邻。即使输入张量本身连续，归约维度也可能隔着输出维。
-合并已有统计量的 `welford_combine` 不走外轴条件后移。后移只处理统计结果，输入读取和输出写回
-各自仍须满足地址边界。[布局判断][contiguous]、[访存掩码][indexing]
-
-下面这段代码位于循环外。它逐个处理已合并的三个统计量，把整行选择从每轮每个位置移到每个输出行。
-有尾块时，循环内已经按完整条件选过状态，合并结果直接沿用。
-
-```python
-        for result, reduced_value in zip(results, reduced):
-            expanded = self.reduction_resize(reduced_value, dim)
-            if outer_mask:
-                # On full tiles every R lane participates. Mask whole output rows once.
-                expanded = f"tl.where(({outer_mask}), {expanded}, 0.0) if ({full_tiles}) else {expanded}"
-            self.post_loop_combine.writeline(f"{result} = {expanded}")
-```
-
-<details markdown="1">
-<summary>补充 DSL · 有 x0_mask 时，行条件在哪里生效？</summary>
-
-这里用[性能分支][perf-rev]的 `var_512` 对照掩码位置。该分支的 `on` 版本选中 `16 × 256`，
-与上面独立 PR 的 `32 × 512` 分开看。第 107 行的读取仍有 `x0_mask`。
-
-```python
-                tmp0 = tl.load(in_ptr0 + (r1 + 512*x0 + 32768*r2), r1_mask & r2_mask & x0_mask, other=0.0)
-```
-
-第 147–150 行在合并后处理行条件，写回时仍把它传给 `tl.store`。
-
-```python
-        tmp1 = tl.where((x0_mask), tmp2.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp2.reshape([X0BLOCK_SUB, 1, 1])
-        tmp5 = tl.where((x0_mask), tmp3.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp3.reshape([X0BLOCK_SUB, 1, 1])
-        tmp6 = tl.where((x0_mask), tmp4.reshape([X0BLOCK_SUB, 1, 1]), 0.0) if (512 % R1BLOCK_SUB == 0 and 32 % R2BLOCK_SUB == 0) else tmp4.reshape([X0BLOCK_SUB, 1, 1])
-        tl.store(out_ptr0 + (x0 + tl.arange(0, 1)), tmp1, x0_mask)
-```
-
-这几行展示行保护出现的位置。本次 `X0BLOCK_SUB=1`，64 行可以整除，`x0_mask` 最终为真。
-`off_mask` 也保留了外层行条件处理。这个例子没有单独测量行掩码后移的耗时。
-
-</details>
-
-为什么额外载入条件不能这样后移？同一行里的位置可能有不同的有效性。
-例如一行宽度和块长都是 4，`_load_mask` 只允许前两个位置参与，读到的值为 `[2, 4, 0, 0]`。
-尽管 `4 % 4 == 0`，正确计数仍为 2，均值为 3。省掉载入条件对应的状态选择，计数就会变成 4，
-均值变成 1.5。这也解释了为什么 `_codegen_mask()` 能简化 R 轴比较，`where_cond` 还要单独检查剩余条件。
-
-对照[条件构造][layout]和[状态选择][guard]，以下用 `extra_mask` 代表额外载入条件，展示这种情况下的 DSL 等价写法。
-这是按生成规则推导的示意，257 列实测用例没有这个额外条件。
-
-```python
-tmp2_valid = (tmp2_valid) & (extra_mask)
-tmp2_mean = tl.where(tmp2_valid, tmp2_mean_next, tmp2_mean)
-tmp2_m2 = tl.where(tmp2_valid, tmp2_m2_next, tmp2_m2)
-tmp2_weight = tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
-```
-
-即使两个 R 轴都整除，`extra_mask` 仍可能只让一行中的部分位置参与统计。此时可复用 `tmp2_valid`，
-三条更新仍须分别选择新旧值。[返回完整 kernel](#dsl-diff)
-
 <a id="regression"></a>
 
-## 两个测试文件分别防什么回归
+## 附录二　独立 PR 的 15 项回归
 
-### `test_reduction_mask_codegen.py` 检查生成规则
+| 测试 | 通过数 | 检查内容 |
+| --- | ---: | --- |
+| [掩码生成规则][rules] | 6 | 检查两个轴的整除式、方向别名与块长参数，遇到动态轴、切分轴等情况要[保留保护][reject] |
+| [多轴 `var_mean`][var-test] | 2 | 两组输入的方差和均值与 eager 一致，并且三个状态共用一次生成的条件 |
+| [已有循环 Welford 回归][regression] | 7 | 覆盖大均值输入的状态合并及旧版原始矩合并 |
 
-[第一个新增测试][rules] 构造 `r2=32`、`r1=3136` 的循环归约，断言返回的条件包含两条轴的整除式。
-它同时检查 `r1_mask` 和 `r1_1_mask`，并检查生成器写入 `r1_numel = 3136` 后仍给调优器保留
-`R1BLOCK_SUB`。随后将外层 R 轴改成切分轴或动态长度，两次都要求返回 `None`。
+其中新增两项规则测试和两个参数化设备用例。新增测试没有直接覆盖外轴条件后移的全部边界，
+例如最后一组含无效行或同一行中还有逐元素的 `_load_mask`。
 
-[第二个新增测试][reject] 分别关闭掩码优化、取消轴分块、设轴长为零、把归约改为 `sum`，
-检查四种情况都退出特化。这样即使设备总是选中同一组分块，也能检查不满足条件时的行为。
-
-### `test_var_mean.py` 检查数值和生成代码
+<details markdown="1">
+<summary>展开查看源码断言与 A5 复现命令</summary>
 
 [新增的参数化测试][var-test] 在 Ascend 950 上执行 `(16, 8, 257)` 和 `(32, 64, 512)` 两种 FP32 输入。
 测试开启 Welford，关闭 persistent 归约与 FX 图缓存，使用 `torch.compile(dynamic=False, fullgraph=True)`。
@@ -834,14 +630,8 @@ tmp2_weight = tl.where(tmp2_valid, tmp2_weight_next, tmp2_weight)
                 self.assertRegex(code, rf"(?m)^ +{target} = (?:{target}_next if [^\n]+ else )?{re.escape(update)}$")
 ```
 
-### A5 回归结果与复现
-
 2026-12-12，Ascend 950，Python 3.11.15，PyTorch `2.13.0+cpu`，torch_npu `2.13.0.dev20261212`，
 Triton Ascend `3.6.0+dev20261210182109`。使用默认 NPU 后端，分别加载基线和独立提交的 `_inductor`。
-
-在 A5 上复测 `7880f4412e`，**6 项掩码规则、2 项多轴设备测试、7 项已有循环 Welford 回归全部通过**。
-其中新增 2 项规则测试和 2 个参数化设备用例。已有回归覆盖大均值输入的状态合并及旧版原始矩合并。
-[已有回归][regression]
 
 使用 PR 对应版本的 `torch_npu`，从 Ascend/pytorch 源码根目录运行下面的测试。
 
@@ -853,26 +643,26 @@ python -m pytest -q test/_inductor/test_welford_persistent_accuracy.py \
   -k 'TestLoopedWelfordAccuracy or TestReductionMaskCodegen or looped_multi_axis_welford_reuses_state_mask'
 ```
 
-上文独立 PR 的 257 列和 512 列 DSL 及下表分块数据采自更新基线前的 `66509503e5`，对照基线为 `c3e87d8f2a`。
-更新基线只新增 `.gitcode/opensource-repo-layout.yaml`，已比对两个版本的源码和测试，内容完全一致。
-另用 [BestTilingRecorder][recorder] 在关闭 split reduction 的对照脚本中记录实际选中的配置。
+</details>
+
+### 为什么文中同一个输入会有两种分块
+
+据[当时的 A5 采集记录][capture]，上文展示的 Triton 源码（DSL）来自 `c3e87d8f2a` 和 `66509503e5`。
+记录中注明，更新基线只新增 `.gitcode/opensource-repo-layout.yaml`，相关代码和测试与独立 PR 的对应版本一致。
+采集时用 [BestTilingRecorder][recorder] 在关闭 split reduction 的对照脚本中记录实际选中的配置。
 基线与 PR 每种输入各生成一个 kernel，PR 在两种配置下都仅生成一次最终 `tmp2_valid = tl.reshape(...)`。
 
-| 输入形状 | 选中的 `R2BLOCK_SUB × R1BLOCK_SUB` | 对应路径 |
+| `var_mean` 输入 | 独立 PR 的源码对照 | 性能分支的计时对照 |
 | --- | --- | --- |
-| `(16, 8, 257)` | `16 × 64` | `257 % 64 = 1`，第五块每行只有一列有效。三条更新复用条件。 |
-| `(32, 64, 512)` | `32 × 512` | 两轴均整除，状态直接采用 `*_next`。 |
+| `(16, 8, 257)` | `16 × 64`，列方向 5 轮 | `16 × 128`，列方向 3 轮 |
+| `(32, 64, 512)` | `32 × 512`，1 个整块 | `16 × 256`，4 个整块 |
 
-这里的块长由当次调优选出，回归只检查条件复用和数值。下文的性能分支对两个输入分别选中
-`16 × 128` 和 `16 × 256`。两组实验分别回答生成代码是否正确、后端保留了哪些优化。
-
-**还可以补两类回归。** 新增测试没有直接断言外轴条件后移的边界。可以构造归约轴相邻、最后一组有无效行
-的用例，检查整块路径只在合并后按行选择。再给同一形状加上逐元素的 `_load_mask`，
-检查循环内三项状态都保留选择，并核对有效样本计数。
+两次实验分别调优。回归检查的是条件复用和数值，未要求调优器选定某个块长。
+源码中仍能看到两种分支，实际留下哪一种由编译该候选时的整除结果决定。
 
 <a id="a5-results"></a>
 
-## A5 固定分块对照中，掩码优化节省多少设备时间
+## 附录三　A5 上 11 个用例的设备耗时
 
 2026-12-14 的性能实验使用 [`perf/welford_upper_4096` 的 `4f2f9c8862`][perf-rev]。
 该分支已通过[整块掩码消减][p3]和[多轴条件复用][p4]引入对应功能，`7880f4412e` 本身不在其提交历史里。
@@ -908,7 +698,13 @@ LN 8191 与 eager 对照时有元素超出容差，该例只引用编译和计�
 
 <a id="adapter-diff"></a>
 
-## 哪些掩码工作从 `.ttadapter` 中消失了
+### 哪些变化保留到了后端
+
+5 个用例的 `.ttadapter` 有变化，其中 4 个减少了边界分支，LN 8976 简化了有效行数的计算。
+其余 6 个用例的文件逐字节相同。文件比较只覆盖这一阶段的中间代码，最终设备耗时仍需实测。
+
+<details markdown="1">
+<summary>展开查看 5 个用例的操作计数和 LN 8192 的代码对照</summary>
 
 下表比较 `off_mask → on`。各列给出整个 `.ttadapter` 文件中**静态操作的净减少数**，每处只数一次。
 `cmpi` 做整数比较，`scf.if` 是条件分支，`fill` 填充缓冲区，`subview` 取内存子区域，
@@ -926,7 +722,7 @@ LN 8976 说明整列有效时仍可能有无效行。199 行按每块 2 行处�
 原先额外把有效行数限制在 0 到 2 之间的操作被消除，但第 27 行仍要比较行数是否小于 2，
 第 31–32 行的读和第 88 行的写仍保留 `?×8976` 的动态行数。直接去掉这些掩码可能越界。
 
-### LN 8192 从动态长度拷贝到固定宽度拷贝
+**LN 8192 从动态长度拷贝到固定宽度拷贝**
 
 输入是 `4 × 2048 × 8192` 的 FP32 张量，每块处理两行、每行 4096 列。
 [选中产物][adapter] 中关闭和开启版本的 SHA-256 前缀分别为 `783a50dd`、`9c3ccabd`。
@@ -974,27 +770,10 @@ LN 8976 说明整列有效时仍可能有无效行。199 行按每块 2 行处�
 - 两版都保留 5 处 `memref.copy`。整块上原来的 3 处条件填充都不会执行。
   **省下的是长度计算、条件控制和动态切片，不能按少执行 3 次填充或少读 3 块数据估算收益。**
 
-### 标量时间少了 9.6540 µs，为什么整核没有快这么多
+</details>
 
-LN 8192 的 profiler 结果如下。前两列为各版本中位数，Δ 单独对 72 组配对差取中位数，
-所以不一定等于前两列直接相减。单位均为 µs。
-
-| 指标 | `off_mask` | `on` | 配对 Δ | Δ 的 95% 区间 |
-| --- | ---: | ---: | ---: | ---: |
-| AIV 标量处理 `aiv_scalar_time` | 30.0785 | 20.3585 | **+9.6540** | [+9.5680, +9.7945] |
-| AIV 向量计算 `aiv_vec_time` | 88.5680 | 88.4625 | +0.0490 | [−0.0270, +0.1855] |
-| AIV 数据搬入 `aiv_mte2_time` | 341.1530 | 341.5170 | −0.5325 | [−0.9830, +0.3130] |
-| 设备 kernel `Duration` | 373.7580 | 373.9060 | **−0.1440** | [−0.5540, +0.3130] |
-
-AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三个时间不能相加。
-边界控制减少与标量时间下降吻合。搬入时间仍约 341 µs，接近整核的 374 µs，输入和输出的有效数据量也未减少。
-这支持“部分标量工作与搬运重叠”的解释。仅凭这些指标还不能确定每条指令的耗时或证明带宽已饱和。
-
-其他用例也要区分这两个指标。`instancenorm` 和 `var_512` 的标量时间分别节省
-**0.1520 µs** 和 **0.2220 µs**，对应设备总时间差为 −0.0180 µs 和 +0.0225 µs。
-`batchnorm` 虽然少了两处条件分支，标量差 +0.0315 µs 的区间仍包含 0。
-
-### 为什么另 6 例的文件相同
+<details markdown="1">
+<summary>展开查看另外 6 个用例及 var_mean 的条件复用</summary>
 
 | 用例 | 关闭和开启 51564 时观察到的现象 |
 | --- | --- |
@@ -1022,9 +801,31 @@ AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三�
 它的两个归约轴分别满足 `32 % 16 == 0` 和 `512 % 256 == 0`。原第 58–61 行的两个比较、
 一次逻辑或和一个分支被消除，输入拷贝从动态的 `1×?×?` 变为固定的 `1×16×256`。
 
+</details>
+
+### 标量时间少了 9.6540 µs，为什么整核没有快这么多
+
+LN 8192 的 profiler 结果如下。前两列为各版本中位数，Δ 单独对 72 组配对差取中位数，
+所以不一定等于前两列直接相减。单位均为 µs。
+
+| 指标 | `off_mask` | `on` | 配对 Δ | Δ 的 95% 区间 |
+| --- | ---: | ---: | ---: | ---: |
+| AIV 标量处理 `aiv_scalar_time` | 30.0785 | 20.3585 | **+9.6540** | [+9.5680, +9.7945] |
+| AIV 向量计算 `aiv_vec_time` | 88.5680 | 88.4625 | +0.0490 | [−0.0270, +0.1855] |
+| AIV 数据搬入 `aiv_mte2_time` | 341.1530 | 341.5170 | −0.5325 | [−0.9830, +0.3130] |
+| 设备 kernel `Duration` | 373.7580 | 373.9060 | **−0.1440** | [−0.5540, +0.3130] |
+
+AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三个时间不能相加。
+边界控制减少与标量时间下降吻合。搬入时间仍约 341 µs，接近整核的 374 µs，输入和输出的有效数据量也未减少。
+这支持“部分标量工作与搬运重叠”的解释。仅凭这些指标还不能确定每条指令的耗时或证明带宽已饱和。
+
+其他用例也要区分这两个指标。`instancenorm` 和 `var_512` 的标量时间分别节省
+**0.1520 µs** 和 **0.2220 µs**，对应设备总时间差为 −0.0180 µs 和 +0.0225 µs。
+`batchnorm` 虽然少了两处条件分支，标量差 +0.0315 µs 的区间仍包含 0。
+
 <a id="full-path"></a>
 
-## 为什么 19.4045 µs 只能归给完整整块路径
+### 为什么不能把 19.4045 µs 算作本次 PR 的收益
 
 在这个分支，[整块判定][branch-full]还决定[是否使用统一计数和分块中心矩][moments]。所有位置每轮都有效时，
 各位置的计数相同，可以用一个标量记录已处理的块数。单 R 轴的行向量化路径还会先在块内求均值和 M2，
@@ -1047,7 +848,8 @@ AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三�
 尤其是 LN 4544，关闭整块路径后每块 2 行超出片上缓冲区（UB）容量，补测把两侧都固定为 1 行。
 分支正常选中 2 行时为 **7.4230 µs**。不能把 1 行配置的回退外推到默认分块，也不能用 2 行对 1 行估算 PR 收益。
 
-### 下一步优先验证什么
+<details markdown="1">
+<summary>展开查看后续可以单独验证的三个问题</summary>
 
 1. **先检查整块路径的分块选择。** 对 LN 4544 单独核对 1 行、2 行的 UB 占用和实际搬运方式。
    同配置可编译时，分别切换统一计数和分块合并，保留自动选优结果作参照。现有数据还无法解释 1 行配置慢的具体原因。
@@ -1060,18 +862,24 @@ AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三�
    LN 8191 同理拆成 7 个整块和 1023 列，仍需保护最后不满 6 行的行块。先仅改输出循环，
    确认整块内动态切片消失且设备时间下降，再考虑动统计循环。尾块不能把填充值计入样本数。
 
+</details>
+
 <a id="a5-comparison"></a>
 
-## 附录 · 51564 与 51565 的联合对照和复核方法
+## 附录四　联合对照与实验设置
 
 两项独立 PR 都基于 `530ca48d9d`。在 [`perf/welford_upper_4096`][branch] 的 [`4f2f9c8862`][perf-rev] 上，
 两个 PR 的头提交均不在该提交的祖先中。该分支通过下列提交实现了相应功能。
-[PR 51565 专文][rsqrt]另列了行级 `rsqrt` 的设备耗时、逐例编译差异和 TA 外提证据。
+[PR 51565 专文][rsqrt]另列了行级 `rsqrt` 的设备耗时、逐例编译差异和 后端代码。
 
 | 独立 PR | 目标分支对应实现 | 主实验如何关闭 |
 | --- | --- | --- |
 | [51564][pr] · [`7880f4412e`][commit] | [P3 整块掩码][p3]、[P4 条件复用][p4] | `off_mask` 关闭 R 掩码常量化、状态直取和条件复用 |
 | [51565][pr65] · [`308cf85ccb`][head65] | [P5 归一化算术外提][p5] | `off_rsqrt` 在写入 `prefix` 前将 `invariant` 设为 `False` |
+
+
+<details markdown="1">
+<summary>展开查看 51564、51565 分别关闭和同时关闭的全部结果</summary>
 
 `on` 使用分支原实现，`off_both` 同时应用两项关闭操作。四个版本都保留[静态 R 长度][static]、
 [外层行掩码处理][branch-guard]与整块统计方法。下表的三列 Δ 分别取 `off_mask`、`off_rsqrt`、
@@ -1106,6 +914,8 @@ LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
 `full_reduction` 和 `var_257`。逐项比较时，无论另一项开关处于什么状态，51565 改变文件的都是同样
 4 例，51564 改变文件的都是同样 5 例。两篇专文逐项对照时，另一项均保持开启。
 
+</details>
+
 ### 实验环境、计时和精度
 
 - **环境**　2026-12-14，NPU_A5 容器，Ascend950PR_9579，物理卡 0 映射为逻辑卡 0。
@@ -1127,6 +937,8 @@ LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
   FP32 用 `atol=1e-4, rtol=1e-3`，FP16 用 `atol=3e-3, rtol=2e-3`。除 LN 8191 外，
   主实验其余 10 例均通过数值对照。结论仅覆盖这些形状、编译版本与所选分块。
 
+<a id="accuracy"></a>
+
 **精度例外。** [LN 8191][tail] 使用 `10000 + randn` 的输入，四个主实验版本之间最大绝对差为 0，
 但与 eager 相比最大绝对差约 **0.0007555**，约 **2.08%** 元素超过本次 FP32 校验阈值。
 复测时仅对该例允许 `on` 在最大绝对差不超过 `8e-4` 时继续计时，其余三版逐一与 `on` 比较。
@@ -1135,6 +947,9 @@ LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
 当前脚本的 [`WELFORD_COLLECT_TTADAPTER=1`][collector] 用于收集最终选中分块的产物。
 该开关不会自动生成 `off_mask`、`off_rsqrt`、`off_both` 或 `off_full_path`，复测时需要按上述条件分别构造对照。
 
+[回到正文](#design) · [设备计时明细][device] · [后端操作计数][adapter]
+
+[capture]: https://github.com/limbochao/torch-learn/blob/f7449dfb4d51cdee5b39355c9c6d11cf1df48960/docs/notes/compiler/codegen/welford-pr51564-design-and-validation.md#L856-L866
 [pr]: https://gitcode.com/Ascend/pytorch/pull/51564
 [base]: https://gitcode.com/Ascend/pytorch/blob/530ca48d9d917d2eabf28181be251d7554335e8d/torch_npu/_inductor/codegen/triton.py#L4135
 [commit]: https://gitcode.com/luqichao/pytorch_new/commit/7880f4412e3d6d14acadecc43c4982df0aea5191
@@ -1150,13 +965,11 @@ LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
 [persistent]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4137
 [condition]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4158
 [filter]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4180
-[loops]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L711
 [upper]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L486
 [numels]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L2619
 [collect]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4364
 [setup]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4568
 [layout]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4601
-[result-masks]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4553
 [emit]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4964
 [where]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4665
 [guard]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4639
@@ -1177,7 +990,6 @@ LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
 [parent]: https://gitcode.com/Ascend/pytorch/pull/51190/diffs
 [proof-origin]: https://gitcode.com/luqichao/pytorch_new/commit/3cae74a44c14d2ea9e0f4ab37451bab06c0a50fc
 [where-origin]: https://gitcode.com/luqichao/pytorch_new/commit/d60bd7778cefc80b1b06ba76b6973a45f0c8cd4d
-[old]: ../../../issue-logs/codegen/welford-divisible-mask-and-shared-where.html
 [recorder]: https://github.com/limbochao/torch-learn/blob/0e5c525733ed3cad0476e1a1c542f87549d181b9/scripts/tools/autotune_tiling.py#L44
 [rsqrt]: welford-rsqrt-pr51565.html
 [branch]: https://gitcode.com/luqichao/pytorch_new/tree/perf/welford_upper_4096
