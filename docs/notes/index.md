@@ -33,20 +33,12 @@ title: 学习笔记
       <p>按源码说明四种 type 的适用场景、赋值覆盖、索引回退，以及 autotune 最终编译模式。</p>
     </div>
     <div>
-      <a href="compiler/codegen/welford-pr51564-design-and-validation.html">PR 51564 · Welford 掩码优化的逐文件解读与 A5 验证</a>
-      <p>按文件解释整块判定、条件复用和回归测试，对照 11 个用例的后端产物、标量时间与设备总耗时。</p>
+      <a href="compiler/codegen/welford-pr51564-design-and-validation.html">PR 51564 · Welford 整块掩码消减、条件复用与 A5 验证</a>
+      <p>从整块判定和 tl.where 条件复用追到 ttadapter，区分标量时间、整核耗时和完整整块路径的收益，附两项 PR 联合对照。</p>
     </div>
     <div>
-      <a href="compiler/codegen/welford-mask-where-pr51564.html">PR 51564 · Welford 掩码消减与 tl.where 条件复用</a>
-      <p>用 A5 上的整块与尾块对照，说明何时可以省掉边界比较，以及三个统计状态如何共用一个掩码。</p>
-    </div>
-    <div>
-      <a href="compiler/codegen/welford-rsqrt-pr51565.html">PR 51565 · Welford 归一化的 rsqrt 外提</a>
-      <p>对照同一 kernel 中按行和按列计算的两个 rsqrt，说明如何从操作数判断哪些计算可以移出输出循环。</p>
-    </div>
-    <div>
-      <a href="compiler/codegen/welford-ttadapter-pr51564-pr51565.html">Welford 在 A5 上的性能分析 · PR 51564 与 51565</a>
-      <p>逐例对照 11 个用例的 ttadapter 与设备耗时，解释哪些计算已被编译器外提、哪些掩码仍有优化空间。</p>
+      <a href="compiler/codegen/welford-rsqrt-pr51565.html">PR 51565 · Welford 行级 rsqrt 外提与 A5 验证</a>
+      <p>对照 11 例设备耗时与编译产物，用 Triton Ascend 源码和逐步编译结果说明外提条件，另看 85 例对照和均值复用。</p>
     </div>
     <div>
       <a href="compiler/codegen/gpu-config-npu-impact.html">GPU 配置在 Ascend NPU 中的影响</a>

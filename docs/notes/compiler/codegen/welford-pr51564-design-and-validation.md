@@ -1,17 +1,25 @@
 ---
-title: PR 51564 · Welford 掩码优化的逐文件解读与 A5 验证
+title: PR 51564 · Welford 整块掩码消减、条件复用与 A5 验证
 ---
 
-# PR 51564 · Welford 掩码优化的逐文件解读与 A5 验证
+# PR 51564 · Welford 整块掩码消减、条件复用与 A5 验证
 
 同一个 `torch.var_mean`，为什么有时可以省掉三次状态更新中的 `tl.where`，有时却必须三次都保留？
 [PR 51564][pr] 在 NPU Inductor 生成循环 Welford 代码时，先判断每条归约轴能否按选中的块长整除。
 **每块都完整且只有归约轴边界条件**时，可以直接更新均值、中心平方和与计数。
 **有尾块**时，三项状态要一起接受或拒绝同一个样本，多轴归约可以只构造一次有效性条件。
 
-独立提交在 A5 上通过了 **15 项测试**。在已有同类优化的性能分支上，8192 列 LayerNorm 的标量处理时间
-减少了 **9.6540 µs**，整个 kernel 的配对节省量为 **−0.1440 µs**，95% 区间跨过零。
-这组数据支持消减整块的边界控制开销，11 个实测用例的单次 forward 均未显示可确认的加速。
+独立 PR 在 A5 上通过 **15 项回归**。在性能分支上固定分块后，11 例中有 4 例减少边界分支，
+1 例简化有效行数计算，6 例的 `.ttadapter` 逐字节相同。**11 例都未测到可确认的单次 forward 加速。**
+
+以 8192 列 LayerNorm 为例，标量处理时间减少 **9.6540 µs**，整核配对节省量为 **−0.1440 µs**，
+95% 置信区间覆盖零。另一次实验同时切换计数方式和统计量合并算法，完整整块路径节省 **19.4045 µs**。
+这部分收益不能单独归给掩码简化。
+
+[实现](#implementation) · [独立 PR 回归](#regression) · [11 例设备耗时](#a5-results) ·
+[掩码在后端的变化](#adapter-diff) · [完整路径与优化方向](#full-path) · [两项 PR 的联合对照](#a5-comparison)
+
+<a id="implementation"></a>
 
 ## PR 改了哪些文件
 
@@ -23,6 +31,10 @@ PR 从 Ascend/pytorch 的 [`530ca48d9d`][base] 出发，在 `perf/inductor-reduc
 | [`torch_npu/_inductor/codegen/triton.py`][mask] | +115 / −40 | 这一层同时知道归约轴、分块参数和掩码来源，可以决定哪些比较可省、哪些条件可共享。 |
 | [`test/_inductor/test_reduction_mask_codegen.py`][rules] | +44 | 直接构造轴和 kernel，覆盖调优器在设备上未必会选到的边界组合。 |
 | [`test/_inductor/test_var_mean.py`][var-test] | +35 | 在 A5 上同时检查方差、均值和生成代码，防止数值正确但条件又被重复展开。 |
+
+这两处修改提取自 [PR 51190][parent] 的[整除判定][proof-origin]和[条件复用][where-origin]。
+独立 PR 沿用 master 的逐位置计数、统计量合并与分块选择，未引入原 PR 中的分块中心矩和循环展开。
+[PR 50781 的分析][old]使用了更早的基线。同一批改动中的行级算术外提见 [PR 51565][rsqrt]。
 
 ### 为什么从代码生成层入手
 
@@ -107,7 +119,7 @@ PR 从 Ascend/pytorch 的 [`530ca48d9d`][base] 出发，在 `perf/inductor-reduc
 同一坐标参与不同方向的广播时会有 `r1`、`r1_1` 等名字，所有别名都要执行相同的判断。
 PR 也把已有的静态向量外轴规则应用到它的别名。[掩码生成][mask]
 
-下面是 A5 上生成的 257 列用例片段。整除分支用 `tl.full(r1.shape, True, tl.int1)`
+下面是 A5 为连续 FP32 输入 `x[16, 8, 257]` 生成的 Triton 源码（DSL）。整除分支用 `tl.full(r1.shape, True, tl.int1)`
 保留一整条轴的布尔张量，尾块分支继续逐位置比较。保留形状很重要，例如将 `[X, 1]` 的行条件
 与 `[1, R]` 的全真掩码相与，结果形状为 `[X, R]`。换成标量 `True` 只会得到 `[X, 1]`，
 后续直接 `reshape` 无法把元素数从 X 变成 X × R。
@@ -117,7 +129,17 @@ PR 也把已有的静态向量外轴规则应用到它的别名。[掩码生成]
                 tmp0 = tl.load(in_ptr0 + (r1 + 257*x0 + 2056*r2), r1_mask & r2_mask, other=0.0)
 ```
 
+对 `torch.var_mean(x, dim=(0, 2), correction=0)`，`x0` 是保留的输出维。
+输入的步长（stride）为 `(2056, 257, 1)`。固定一个 `x0`，`r2` 从 0 到 15，`r1` 从 0 到 256。
+`other=0.0` 只规定越界时的读取结果。要让补的零不影响均值、中心平方和与样本数，还要控制状态更新。
+
 ### 3. 将同一个条件交给三条状态更新
+
+基线在更新 `mean` 时内联了整段有效性条件。`m2`、`weight` 又各自内联一次同样的首参数。
+
+```python
+                tmp2_mean = tl.where(tl.reshape(tl.broadcast_to(((tl.ravel(triton_helpers.promote_to_tensor(r2_mask)) & tl.full([R2BLOCK_SUB], True, tl.int1)).reshape([R2BLOCK_SUB, 1]) & (tl.ravel(triton_helpers.promote_to_tensor(r1_mask)) & tl.full([R1BLOCK_SUB], True, tl.int1)).reshape([1, R1BLOCK_SUB])), [R2BLOCK_SUB, R1BLOCK_SUB]), [R2BLOCK_SUB* R1BLOCK_SUB]), tmp2_mean_next, tmp2_mean)
+```
 
 `reduction()` 先收集轴掩码和额外的 `_load_mask`。对于有掩码的多轴循环 Welford，
 PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回生成的变量名。
@@ -138,7 +160,7 @@ PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回
 让生成器在判断名字和拼接源码时也能处理编译器临时变量。归约后的结果继续携带外轴掩码。
 [掩码变形][layout]、[结果掩码][result-masks]
 
-为何先暂存？是否可以跳过这段计算，要看所有剩余条件。生成器在调用 `welford_reduce()` 前才插入
+能否跳过掩码计算取决于所有剩余条件。生成器在调用 `welford_reduce()` 前才插入
 `mask_setup`。可做整块特化时，代码放在 `if not (整除条件)` 内。需要掩码时，在当前循环中构造一次，
 下一轮随索引重新计算。[插入位置][emit]
 
@@ -160,8 +182,7 @@ PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回
 +            return masked
 ```
 
-以 `torch.var_mean(x, dim=(0, 2), correction=0)`、`x.shape = (16, 8, 257)` 为例。
-独立 PR 的 A5 代码对照选中 `16 × 64`。每个输出有 1024 个 lane，前四轮都接受样本，
+上述 257 列用例在独立 PR 的 A5 对照中选中 `16 × 64`。每个输出有 1024 个 lane，前四轮都接受样本，
 第五轮只有列索引 256 有效。16 个 lane 的计数为 5，1008 个 lane 的计数为 4，
 合计 `16 × 5 + 1008 × 4 = 4112`，正好等于 `16 × 257`。若把补零也纳入统计，计数会变成 5120。
 
@@ -169,6 +190,13 @@ PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回
 三个状态据此一起更新或一起保留。`weight == 0` 另行处理每个 lane 的第一个有效样本。
 
 ```python
+                if not (257 % R1BLOCK_SUB == 0 and 16 % R2BLOCK_SUB == 0):
+                    tmp2_valid_r2 = tl.ravel(triton_helpers.promote_to_tensor(r2_mask))
+                    tmp2_valid_r2 = (tmp2_valid_r2 & tl.full([R2BLOCK_SUB], True, tl.int1))
+                    tmp2_valid_r2 = tmp2_valid_r2.reshape([R2BLOCK_SUB, 1])
+                    tmp2_valid_r1 = tl.ravel(triton_helpers.promote_to_tensor(r1_mask))
+                    tmp2_valid_r1 = (tmp2_valid_r1 & tl.full([R1BLOCK_SUB], True, tl.int1))
+                    tmp2_valid_r1 = tmp2_valid_r1.reshape([1, R1BLOCK_SUB])
                     tmp2_valid = tmp2_valid_r2 & tmp2_valid_r1
                     tmp2_valid = tl.broadcast_to((tmp2_valid), [R2BLOCK_SUB, R1BLOCK_SUB])
                     tmp2_valid = tl.reshape(tmp2_valid, [R2BLOCK_SUB* R1BLOCK_SUB])
@@ -182,7 +210,6 @@ PR 用 `IndentedBuffer` 暂存将要写入 kernel 的代码，`mask_step` 返回
 
 因此，尾块路径把**三份内联条件合为一份**，仍需要三次状态选择。对 `(32, 64, 512)`，
 当次选中 `32 × 512`，两个轴都整除，且只有 R 轴掩码，三项状态都能直接使用 `*_next`。
-[基线和 PR 的生成代码对照][examples]
 
 ### 4. 区分轴边界、整行有效性和额外载入条件
 
@@ -218,6 +245,8 @@ PR 给内部的 `welford_reduce()` 传入 `full_tiles` 和 `outer_mask`，把整
 尽管 `4 % 4 == 0`，正确计数仍为 2，均值为 3。省掉载入条件对应的状态选择，计数就会变成 4，
 均值变成 1.5。这也解释了为什么 `_codegen_mask()` 能简化 R 轴比较，`where_cond` 还要单独检查剩余条件。
 
+<a id="regression"></a>
+
 ## 两个测试文件分别防什么回归
 
 ### `test_reduction_mask_codegen.py` 检查生成规则
@@ -251,7 +280,12 @@ PR 给内部的 `welford_reduce()` 传入 `full_tiles` 和 `outer_mask`，把整
                 self.assertRegex(code, rf"(?m)^ +{target} = (?:{target}_next if [^\n]+ else )?{re.escape(update)}$")
 ```
 
-2026-12-12 在 A5 上复测 `7880f4412e`，**6 项掩码规则、2 项多轴设备测试、7 项已有循环 Welford 回归全部通过**。
+### A5 回归结果与复现
+
+2026-12-12，Ascend 950，Python 3.11.15，PyTorch `2.13.0+cpu`，torch_npu `2.13.0.dev20261212`，
+Triton Ascend `3.6.0+dev20261210182109`。使用默认 NPU 后端，分别加载基线和独立提交的 `_inductor`。
+
+在 A5 上复测 `7880f4412e`，**6 项掩码规则、2 项多轴设备测试、7 项已有循环 Welford 回归全部通过**。
 其中新增 2 项规则测试和 2 个参数化设备用例。已有回归覆盖大均值输入的状态合并及旧版原始矩合并。
 [已有回归][regression]
 
@@ -265,63 +299,92 @@ python -m pytest -q test/_inductor/test_welford_persistent_accuracy.py \
   -k 'TestLoopedWelfordAccuracy or TestReductionMaskCodegen or looped_multi_axis_welford_reuses_state_mask'
 ```
 
-上面的生成代码和分块来自独立采集，采集时关闭了跨 program 的归约切分。
-采集版本 `66509503e5` 与最终提交的 `_inductor` 实现和测试逐文件相同。
-测试断言关注同一个条件是否被复用，具体块长由每次调优决定。[采集版本及配置][examples]
+本节及上文的 DSL 和分块数据采自更新基线前的 `66509503e5`，对照基线为 `c3e87d8f2a`。
+更新基线只新增 `.gitcode/opensource-repo-layout.yaml`，已比对两个版本的源码和测试，内容完全一致。
+另用 [BestTilingRecorder][recorder] 在关闭 split reduction 的对照脚本中记录实际选中的配置。
+基线与 PR 每种输入各生成一个 kernel，PR 在两种配置下都仅生成一次最终 `tmp2_valid = tl.reshape(...)`。
+
+| 输入形状 | 选中的 `R2BLOCK_SUB × R1BLOCK_SUB` | 对应路径 |
+| --- | --- | --- |
+| `(16, 8, 257)` | `16 × 64` | `257 % 64 = 1`，第五块每行只有一列有效。三条更新复用条件。 |
+| `(32, 64, 512)` | `32 × 512` | 两轴均整除，状态直接采用 `*_next`。 |
+
+这里的块长由当次调优选出，回归只检查条件复用和数值。下文的性能分支对两个输入分别选中
+`16 × 128` 和 `16 × 256`。两组实验分别回答生成代码是否正确、后端保留了哪些优化。
 
 **还可以补两类回归。** 新增测试没有直接断言外轴条件后移的边界。可以构造归约轴相邻、最后一组有无效行
 的用例，检查整块路径只在合并后按行选择。再给同一形状加上逐元素的 `_load_mask`，
 检查循环内三项状态都保留选择，并核对有效样本计数。
 
-## A5 上哪些改动能体现在设备时间里
+<a id="a5-results"></a>
 
-### 性能对照的范围
+## A5 固定分块对照中，掩码优化节省多少设备时间
 
 2026-12-14 的性能实验使用 [`perf/welford_upper_4096` 的 `4f2f9c8862`][perf-rev]。
 该分支已通过[整块掩码消减][p3]和[多轴条件复用][p4]引入对应功能，`7880f4412e` 本身不在其提交历史里。
 例如，分支还支持将部分单轴行向量化归约的行掩码后移，独立 PR 将这条规则限制在多轴。
-因此下表衡量**分支上掩码优化的增量**，独立提交相对 master 的设备加速仍待直接测量。[分支判断][branch-guard]
+下表衡量**分支上掩码优化的增量**，独立提交相对 master 的设备加速仍待直接测量。[分支判断][branch-guard]
 
-- `on` 使用分支原实现。`off_mask` 关闭 R 轴掩码常量化、状态直接取新值和多轴条件复用。
-  两组都开启 Welford，沿用相同的静态轴长、外轴处理、统计方法和启动参数。
-- 在 NPU_A5 的 `pta_213_case` 环境使用 Ascend950PR_9579、PyTorch `2.13.0+cpu`、
-  torch_npu `2.13.0.dev20261129`、Triton Ascend `3.6.0` 和 CANN `9.3.0-beta.1`。
-  从 [NPU 性能脚本][perf-script] 取 9 个用例的输入和 forward，另补两例多轴 `var_mean`。
-- 用 `output_code_0.py` 里的 kernel 源码匹配实测缓存，根据 `.ttir` 中的源码路径找到同目录的
-  `.ttadapter`。只比较最终选中分块的文件。[产物匹配与计时方法][study]
-  当前脚本的 [`WELFORD_COLLECT_TTADAPTER=1`][collector] 用于收集选中产物，`off_mask` 需要单独构造实验对照。
-- 固定 `on` 选中的分块，预热后在同一进程对相同输入随机交错执行，3 轮各 24 组。
-  每次 forward 汇总关联 kernel 的 `Duration(us)`。编译和主机耗时在计时范围之外。
-  **配对节省量 Δ** 先在每组计算 `off_mask − on`，再取 72 个差值的中位数。正数表示省时。
-  对配对差有放回重采样 4000 次得到 95% 区间。[设备明细][device]
+在 NPU_A5 的 `pta_213_case` 环境中，取 [NPU 性能脚本][perf-script] 的 9 个用例，另补 2 例多轴 `var_mean`。
+`on` 为分支原实现。`off_mask` 关闭 [R 轴掩码常量化][branch-mask]、[状态直接取新值][branch-where]和[多轴条件复用][branch-share]。
+两版都开启 Welford、行级算术外提与整块统计，分块和启动参数固定为 `on` 的选择。
+
+每次 forward 对设备 kernel 的 `Duration(us)` 求和，排除编译和主机耗时。
+**配对节省量 Δ** 取同一输入下 72 组 `off_mask − on` 的中位数，正数表示省时。
+表中 LN 指 LayerNorm，`.ttadapter` 是 Ascend 后端的中间表示。仅比较选中分块的产物。
 
 | 用例 | 选中 kernel 的 `.ttadapter` 变化 | 关闭 µs | 开启 µs | Δ µs | Δ 的 95% 区间 µs |
 | --- | --- | ---: | ---: | ---: | ---: |
-| LayerNorm 8192 列 | 少 3 处边界分支 | 373.7580 | 373.9060 | −0.1440 | [−0.5540, +0.3130] |
+| LN 8192 | 少 3 处边界分支 | 373.7580 | 373.9060 | −0.1440 | [−0.5540, +0.3130] |
 | `batchnorm` | 少 2 处分支 | 5.3245 | 5.3730 | −0.0545 | [−0.1125, +0.0400] |
 | `instancenorm` | 少 2 处分支 | 21.1480 | 21.1715 | −0.0180 | [−0.1385, +0.0830] |
 | `var_512` | 少 1 处分支和 1 次逻辑或 | 5.8195 | 5.7940 | +0.0225 | [−0.0320, +0.0860] |
-| LayerNorm 8976 列 | 各少 1 次行数上、下界计算 | 6.6690 | 6.6490 | +0.1325 | [−0.0370, +0.1925] |
-| LayerNorm 4544 列 | 相同，后端已消去比较 | 7.4740 | 7.4230 | −0.0540 | [−0.2240, +0.0990] |
+| LN 8976 | 各少 1 次行数上、下界计算 | 6.6690 | 6.6490 | +0.1325 | [−0.0370, +0.1925] |
+| LN 4544 | 相同，后端已消去比较 | 7.4740 | 7.4230 | −0.0540 | [−0.2240, +0.0990] |
 | `groupnorm_large` | 归约和逐元素两个 kernel 均相同 | 7.5480 | 7.5840 | −0.0495 | [−0.1630, +0.0595] |
-| LayerNorm 5036 列 | 相同，尾块有 940 列 | 14.4230 | 14.4055 | +0.0190 | [−0.0355, +0.0940] |
-| `tail_block`，8191 列 | 相同，尾块有 1023 列 | 498.8705 | 498.2210 | +0.0665 | [−1.0950, +1.4650] |
+| LN 5036 | 相同，尾块有 940 列 | 14.4230 | 14.4055 | +0.0190 | [−0.0355, +0.0940] |
+| LN 8191（`tail_block`） | 相同，尾块有 1023 列 | 498.8705 | 498.2210 | +0.0665 | [−1.0950, +1.4650] |
 | `full_reduction` | 相同，R 轴按 program 切分 | 3.0745 | 3.0590 | −0.0030 | [−0.0220, +0.0040] |
 | `var_257` | 相同，后端已复用条件 | 4.8000 | 4.8045 | −0.0030 | [−0.0155, +0.0070] |
 
 关闭、开启两列各取设备时间中位数，直接相减可能与配对 Δ 不同。表中 11 个区间都包含零。
 GroupNorm 的耗时包括归约与逐元素两个 kernel。按文件逐字节核对，12 对中有 7 对相同。
-`.ttadapter` 是 Ascend 后端的中间表示，表中分支数按文件中的静态位置统计。
-[各用例的完整名称、分块、文件哈希和操作计数][adapter]
+LN 8191 与 eager 对照时有元素超出容差，该例只引用编译和计时结果。
+[设备明细][device] · [分块、哈希和操作计数][adapter] · [采样与精度说明](#a5-comparison)
 
-精度方面，`tail_block` 的输入为 `10000 + randn`。两组输出最大绝对差为 0，
-但 `on` 与 eager 最大绝对差约 `0.0007555`，约 2.08% 元素超出本轮 FP32 阈值
-`atol=1e-4, rtol=1e-3`。该例只列性能，另外 10 例通过精度对照。[对照方法与精度记录][study]
+<a id="adapter-diff"></a>
 
-### 8192 列 LayerNorm 为什么标量时间下降，整核耗时接近
+## 哪些掩码工作从 `.ttadapter` 中消失了
+
+下表比较 `off_mask → on`。各列给出整个 `.ttadapter` 文件中**静态操作的净减少数**，每处只数一次。
+`cmpi` 做整数比较，`scf.if` 是条件分支，`fill` 填充缓冲区，`subview` 取内存子区域，
+`extract_slice` 截取张量的有效范围。
+
+| 用例 | `cmpi` | `scf.if` | `fill` | `subview` | `extract_slice` | 变化位置 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| LN 8192 | 1 | 3 | 3 | 7 | 1 | 输出循环的输入、权重、偏置和写回 |
+| `batchnorm` | 2 | 2 | 2 | 5 | 1 | 统计、输出各一次输入读取，另有输出写回 |
+| `instancenorm` | 2 | 2 | 2 | 5 | 1 | 首块之后的统计循环和输出循环 |
+| `var_512` | 2 | 1 | 1 | 2 | 0 | 两轴长度检查及合并条件的 1 条 `arith.ori` 一起消失 |
+| LN 8976 | 0 | 0 | 0 | 0 | 0 | 少 1 条 `arith.minsi` 和 1 条 `arith.maxsi`，仍须保护尾行 |
+
+LN 8976 说明整列有效时仍可能有无效行。199 行按每块 2 行处理，最后一块只有 1 行。
+原先额外把有效行数限制在 0 到 2 之间的操作被消除，但第 27 行仍要比较行数是否小于 2，
+第 31–32 行的读和第 88 行的写仍保留 `?×8976` 的动态行数。直接去掉这些掩码可能越界。
+
+### LN 8192 从动态长度拷贝到固定宽度拷贝
 
 输入是 `4 × 2048 × 8192` 的 FP32 张量，每块处理两行、每行 4096 列。
-关闭优化时，输出循环的 `.ttadapter` 先从列起点 `%41` 算出有效列数 `%47`，再判断是否需要补零。
+[选中产物][adapter] 中关闭和开启版本的 SHA-256 前缀分别为 `783a50dd`、`9c3ccabd`。
+开启时，DSL 中的 R 轴条件可以在编译时确定。
+
+```python
+                r2_mask = tl.full(r2.shape, True, tl.int1) if (8192 % R2BLOCK_SUB == 0) else r2 < r2_numel
+                tmp7 = tl.load(in_ptr0 + (r2 + 8192*x1 + 16777216*y0), r2_mask & x1_mask, other=0.0)
+```
+
+关闭优化时，`.ttadapter` 第 96 行开始输出循环。第 103–113 行先算出有效列数 `%47`，
+再决定是否补零，并按有效列数复制输入。类型中的 `?` 表示运行时才能确定的长度。
 
 ```mlir
           %44 = arith.addi %41, %c4096 : index
@@ -332,52 +395,191 @@ GroupNorm 的耗时包括归约与逐元素两个 kernel。按文件逐字节核
           scf.if %48 {
             linalg.fill ins(%cst_3 : f32) outs(%alloc_20 : memref<2x4096xf32>)
           } {hivm.unlikely_condition}
+          %subview = memref.subview %reinterpret_cast_19[0, 0] [2, %47] [1, 1] : memref<2x4096xf32, strided<[8192, 1], offset: ?>> to memref<2x?xf32, strided<[8192, 1], offset: ?>>
+          %subview_21 = memref.subview %alloc_20[0, 0] [2, %47] [1, 1] : memref<2x4096xf32> to memref<2x?xf32, strided<[4096, 1]>>
+          memref.copy %subview, %subview_21 : memref<2x?xf32, strided<[8192, 1], offset: ?>> to memref<2x?xf32, strided<[4096, 1]>>
 ```
 
-两轮的 `%41` 分别为 0 和 4096，算出的 `%47` 都是 4096，所以 `%48` 两轮都为假。
-输入、权重、偏置三处读取都使用这个条件。开启优化后，输入拷贝从动态列数 `2×?` 变为固定的 `2×4096`。
+把两次迭代的列偏移 `%41` 代入上面的表达式，可以直接看出为什么分支永远不成立。
+
+| `%41` | `%44 = 起点 + 4096` | `%45 = max(起点, 8192)` | `%46 = min(%44, %45)` | `%47 = %46 - 起点` | `%48` |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 4096 | 8192 | 4096 | 4096 | 假 |
+| 4096 | 8192 | 8192 | 8192 | 4096 | 假 |
+
+开启后，第 103 行直接复制 `2×4096` 的输入。行跨度仍为 8192，起始地址仍随行和列偏移变化。
 
 ```mlir
           memref.copy %reinterpret_cast_19, %alloc_20 : memref<2x4096xf32, strided<[8192, 1], offset: ?>> to memref<2x4096xf32>
 ```
 
-整个文件少了 1 个整数比较、3 个 `scf.if` 和 3 个分支内的 `linalg.fill`。
-三处读各省去两个 `memref.subview`，写回再省去一个子视图和一个 `tensor.extract_slice`。
-两轮原本就不会执行补零，去掉的是判断和动态切片，读写的有效数据量相同。标量时间下降与这些变化一致。
-[选中产物][adapter] 中关闭和开启版本的 SHA-256 前缀分别为 `783a50dd`、`9c3ccabd`。
+- 输入、权重和偏置共用第 107 行的 `%48`。原第 108、117、126 行各有一处 `scf.if`。
+  开启后，第 103、107、111 行直接复制，每次少构造源和目的两个子视图，合计少 6 处。
+- 写回时，原第 142–144 行截取有效输出，再写入目的子视图。开启后第 122 行直接写整块，
+  又少 1 处 `subview` 和 1 处 `extract_slice`。
+- 两版都保留 5 处 `memref.copy`。整块上原来的 3 处条件填充都不会执行。
+  **省下的是长度计算、条件控制和动态切片，不能按少执行 3 次填充或少读 3 块数据估算收益。**
 
-| 同一个 kernel 的 profiler 指标 | 关闭 µs | 开启 µs | 配对 Δ µs | 95% 区间 µs |
+### 标量时间少了 9.6540 µs，为什么整核没有快这么多
+
+LN 8192 的 profiler 结果如下。前两列为各版本中位数，Δ 单独对 72 组配对差取中位数，
+所以不一定等于前两列直接相减。单位均为 µs。
+
+| 指标 | `off_mask` | `on` | 配对 Δ | Δ 的 95% 区间 |
 | --- | ---: | ---: | ---: | ---: |
-| 向量核标量处理 `aiv_scalar_time` | 30.0785 | 20.3585 | +9.6540 | [+9.5680, +9.7945] |
-| 向量计算 `aiv_vec_time` | 88.5680 | 88.4625 | +0.0490 | [−0.0270, +0.1855] |
-| 数据搬入 `aiv_mte2_time` | 341.1530 | 341.5170 | −0.5325 | [−0.9830, +0.3130] |
-| 整核 `Duration` | 373.7580 | 373.9060 | −0.1440 | [−0.5540, +0.3130] |
+| AIV 标量处理 `aiv_scalar_time` | 30.0785 | 20.3585 | **+9.6540** | [+9.5680, +9.7945] |
+| AIV 向量计算 `aiv_vec_time` | 88.5680 | 88.4625 | +0.0490 | [−0.0270, +0.1855] |
+| AIV 数据搬入 `aiv_mte2_time` | 341.1530 | 341.5170 | −0.5325 | [−0.9830, +0.3130] |
+| 设备 kernel `Duration` | 373.7580 | 373.9060 | **−0.1440** | [−0.5540, +0.3130] |
 
-标量处理、向量计算和数据搬入可以重叠。搬入仍约 341 µs，接近整核的 374 µs。
-这与部分标量工作被搬运覆盖的解释一致。单独看标量时间会高估 forward 能节省的时间。
-另一组实验同时切换了统一计数和分块中心矩合并，测到的 **19.4045 µs** 属于完整整块路径的合计收益。
-[分支的统计方法][moments]、[完整路径对照][study]
+AIV 是向量核。标量控制、向量计算和数据搬入可以并行，三个时间不能相加。
+边界控制减少与标量时间下降吻合。搬入时间仍约 341 µs，接近整核的 374 µs，输入和输出的有效数据量也未减少。
+这支持“部分标量工作与搬运重叠”的解释。仅凭这些指标还不能确定每条指令的耗时或证明带宽已饱和。
 
-### 257 列的条件复用为什么没有继续减少操作
+其他用例也要区分这两个指标。`instancenorm` 和 `var_512` 的标量时间分别节省
+**0.1520 µs** 和 **0.2220 µs**，对应设备总时间差为 −0.0180 µs 和 +0.0225 µs。
+`batchnorm` 虽然少了两处条件分支，标量差 +0.0315 µs 的区间仍包含 0。
+
+### 为什么另 6 例的文件相同
+
+| 用例 | 关闭和开启 51564 时观察到的现象 |
+| --- | --- |
+| LN 4544、`groupnorm_large` | R 可整除。`.ttir` 的 `arith.cmpi` 分别从 1、2 处变成 0，到了 `.ttadapter` 两版均已消除 |
+| LN 5036、8191 | R 不能整除。最后一块分别有 940、1023 列有效，两版都必须处理尾块 |
+| `full_reduction` | R0 是切分轴，即使 8192 可被 1024 整除也不通过整块判断，DSL 就相同 |
+| `var_257` | 257 列按 128 分成 128、128、1。DSL 复用条件，编译器在两版中也都复用了同一条件 |
 
 性能分支对 `var_257` 选中 `16 × 128`，列方向分为 `128 + 128 + 1`。
-在两版更早的 Triton 中间表示 `.ttir` 中，第 58 行都只生成一个 `arith.andi` 结果 `%tmp0_48`，
-第 70–72 行的三个 `arith.select` 都引用它。生成源码中内联三次的条件已被编译器合并，
-两份 `.ttadapter` 的 SHA-256 都以 `4603e3ec` 开头，逐字节相同。
+关闭时三个 `tl.where` 分别内联了条件，开启时先算 `tmp1_valid` 再复用。
+两版 `.ttir` 第 58 行都只有一次 `arith.andi` 生成 `%tmp0_48`，第 70–72 行都使用它。
 
-相同的多轴归约换成 `var_512` 后，性能分支选中 `16 × 256`，两个轴都能整除。
-输入拷贝从 `1×?×?` 变成 `1×16×256`，省去两次长度比较、一次逻辑或及一个补零分支。
-标量时间的配对节省量为 `0.2220 µs`，整核为 `0.0225 µs`，后者的区间仍跨零。
-[中间表示对照][adapter]、[设备时间][device]
+```mlir
+        %tmp1_mean_57 = arith.select %tmp0_48, %tmp1_mean_next_56, %tmp1_mean : tensor<1x16x128xi1>, tensor<1x16x128xf32> loc(#loc100)
+        %tmp1_m2_58 = arith.select %tmp0_48, %tmp1_m2_next, %tmp1_m2 : tensor<1x16x128xi1>, tensor<1x16x128xf32> loc(#loc101)
+        %tmp1_weight_59 = arith.select %tmp0_48, %new_weight, %tmp1_weight_39 : tensor<1x16x128xi1>, tensor<1x16x128xf32> loc(#loc102)
+```
 
-## 还有哪些可验证的优化空间
+上面三个选择分别更新均值、M2、计数。共用条件后，仍要分别选出三个状态的值。
+两版 `.ttir` 全文都含 9 处 `arith.select`，`.ttadapter` 都含 6 处。
+两份 `.ttadapter` 的 SHA-256 均以 `4603e3ec` 开头，逐字节相同。
+这说明本例没有通过显式复用再省掉两次设备判断。
 
-- **只给最后一块保留列保护。** 当前整除判断覆盖整个候选。5036 列按 1024 分块时，
-  只要最后 940 列存在，前四块也走通用输出循环。可以先让前四块使用固定宽度，只对最后一块检查边界。
-  验证时检查整块内的动态切片是否消失、尾块样本数和数值是否正确，再比较设备时间。
-- **对 8192 列检查输入的第二遍读取。** 统计阶段读过两块输入，输出阶段又读了一遍。
-  第二遍逻辑读取量为 `4 × 2048 × 8192 × 4 B = 256 MiB`。尝试片上复用时需一并检查缓冲区容量和并行度。
-  该实验没有采集 L2 命中率，实际外部内存流量仍需单独测量。[读取位置与分块对照][study]
+多轴整块的 `var_512` 则连两个轴的边界条件都可以去掉。
+它的两个归约轴分别满足 `32 % 16 == 0` 和 `512 % 256 == 0`。原第 58–61 行的两个比较、
+一次逻辑或和一个分支被消除，输入拷贝从动态的 `1×?×?` 变为固定的 `1×16×256`。
+
+<a id="full-path"></a>
+
+## 为什么 19.4045 µs 只能归给完整整块路径
+
+在这个分支，[整块判定][branch-full]还决定[是否使用统一计数和分块中心矩][moments]。所有位置每轮都有效时，
+各位置的计数相同，可以用一个标量记录已处理的块数。单 R 轴的行向量化路径还会先在块内求均值和 M2，
+然后逐行合并。以 LN 8192 为例，原来跨块保留的均值、M2 和计数各为 `[2,4096]`，
+现在均值和 M2 各为 `[2,1]`，计数是一个标量。即使在主实验中切到 `off_mask`，这种统计方式仍然生效。
+
+补充对照 `off_full_path` 让 `_welford_full_tiles_condition()` 直接返回 `None`。
+这会同时改变静态 R 长度生成、掩码、计数和部分用例的合并方法，保留多轴条件命名。
+以下是独立配对测量，`on` 的采样与主表不同。时间均为 µs。
+
+| 用例 | 关闭整块路径 | 开启整块路径 | 配对 Δ | Δ 的 95% 区间 |
+| --- | ---: | ---: | ---: | ---: |
+| LN 8192 | 393.5000 | 374.0720 | **+19.4045** | [+18.4775, +20.2560] |
+| `batchnorm` | 7.7790 | 5.3925 | **+2.2575** | [+2.1935, +2.4175] |
+| `instancenorm` | 26.9775 | 20.8530 | **+6.1200** | [+5.9685, +6.3625] |
+| `var_512` | 10.4435 | 5.8080 | **+4.6585** | [+4.5835, +4.6815] |
+| LN 4544，固定每块 1 行 | 15.6575 | 57.5880 | **−41.9555** | [−42.1365, −41.8235] |
+
+这组数据支持优先研究统计方法与分块的配合。它不能单独量出统一计数、分块合并或 51564 各自占多少。
+尤其是 LN 4544，关闭整块路径后每块 2 行超出片上缓冲区（UB）容量，补测把两侧都固定为 1 行。
+分支正常选中 2 行时为 **7.4230 µs**。不能把 1 行配置的回退外推到默认分块，也不能用 2 行对 1 行估算 PR 收益。
+
+### 下一步优先验证什么
+
+1. **先检查整块路径的分块选择。** 对 LN 4544 单独核对 1 行、2 行的 UB 占用和实际搬运方式。
+   同配置可编译时，分别切换统一计数和分块合并，保留自动选优结果作参照。现有数据还无法解释 1 行配置慢的具体原因。
+2. **对 LN 8192 优先检查输入的第二次读取。** `on` 的 `.ttadapter` 第 37、63 行分别读取两块输入做统计，
+   第 103 行在输出循环再次读取。按 `4×2048×8192×4` 字节估算，第二遍逻辑读取为 256 MiB，
+   本次未采集 L2 命中率，无法据此推算外部内存流量。可以缩小行块以尝试片上复用，
+   对比现有两遍读取的耗时，同时检查 UB 容量和并行度。
+3. **把尾块单独处理。** LN 5036 的第 103–154 行在同一个输出循环中处理全部 5 块，
+   第 113 行每轮都检查有效宽度。可让前 4 块固定宽度，只给最后 940 列保留保护。
+   LN 8191 同理拆成 7 个整块和 1023 列，仍需保护最后不满 6 行的行块。先仅改输出循环，
+   确认整块内动态切片消失且设备时间下降，再考虑动统计循环。尾块不能把填充值计入样本数。
+
+<a id="a5-comparison"></a>
+
+## 附录 · 51564 与 51565 的联合对照和复核方法
+
+两项独立 PR 都基于 `530ca48d9d`。在 [`perf/welford_upper_4096`][branch] 的 [`4f2f9c8862`][perf-rev] 上，
+两个 PR 的头提交均不在该提交的祖先中。该分支通过下列提交实现了相应功能。
+[PR 51565 专文][rsqrt]另列了行级 `rsqrt` 的设备耗时、逐例编译差异和 TA 外提证据。
+
+| 独立 PR | 目标分支对应实现 | 主实验如何关闭 |
+| --- | --- | --- |
+| [51564][pr] · [`7880f4412e`][commit] | [P3 整块掩码][p3]、[P4 条件复用][p4] | `off_mask` 关闭 R 掩码常量化、状态直取和条件复用 |
+| [51565][pr65] · [`308cf85ccb`][head65] | [P5 归一化算术外提][p5] | `off_rsqrt` 在写入 `prefix` 前将 `invariant` 设为 `False` |
+
+`on` 使用分支原实现，`off_both` 同时应用两项关闭操作。四个版本都保留[静态 R 长度][static]、
+[外层行掩码处理][branch-guard]与整块统计方法。下表的三列 Δ 分别取 `off_mask`、`off_rsqrt`、
+`off_both` 与同组 `on` 的耗时差中位数，正值表示开启后省时。单位均为 µs。
+
+| 用例 | 输入 shape | R 长度 / 每块长度 | on | Δ 51564 | Δ 51565 | Δ 两项 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| LN 5036 | 384×5036 | 5036 / 1024 | 14.4055 | +0.0190 | −0.0085 | −0.0375 |
+| LN 8191（`tail_block`） | 2×4096×8191 | 8191 / 1024 | 498.2210 | +0.0665 | +0.3400 | +0.2775 |
+| LN 8192（`layernorm`） | 4×2048×8192 | 8192 / 4096 | 373.9060 | −0.1440 | +0.0275 | −0.0435 |
+| `instancenorm` | 8×64×80×80 | 6400 / 256 | 21.1715 | −0.0180 | −0.0765 | −0.0035 |
+| LN 4544 | 384×4544 | 4544 / 4544 | 7.4230 | −0.0540 | −0.0805 | −0.1180 |
+| LN 8976 | 199×8976 | 8976 / 8976 | 6.6490 | +0.1325 | +0.0170 | −0.0510 |
+| `batchnorm` | 32×64×16×16 | 32×256 / 32×128 | 5.3730 | −0.0545 | +0.0010 | −0.0800 |
+| `groupnorm_large` | 8×256×16×16 | 8192 / 4096 | 7.5840 | −0.0495 | −0.0285 | +0.0290 |
+| `full_reduction` | 2×4096 | 8192 / 1024 | 3.0590 | −0.0030 | −0.0025 | +0.0030 |
+| `var_257`（补充） | 16×8×257 | 16×257 / 16×128 | 4.8045 | −0.0030 | −0.0065 | +0.0045 |
+| `var_512`（补充） | 32×64×512 | 32×512 / 16×256 | 5.7940 | +0.0225 | −0.0180 | +0.0025 |
+
+LN 表示 LayerNorm，R 表示归约轴，一块是一次循环处理的元素范围。
+LN 4544、5036 对应 [qianchuan_v4952 的 M384 两例][qian]，LN 8976 对应
+[ad_noc_ecom_cvr_lrm_v71 的 M199 用例][ad]。这三例输入为 FP16，其余为 FP32。
+其余原脚本用例见[基础归一化和全归约][perf-basic]、[大均值尾块][tail]。
+两例补充测试均执行 `torch.var_mean(x, dim=(0, 2), correction=0)`。
+
+**33 个设备耗时差的 95% 置信区间都包含 0**。例如 LN 8191 的外提的配对节省量为 0.3400 µs，
+但区间为 [−0.7830, +1.1530] µs，且两个版本的 `.ttadapter` 逐字节相同。
+[设备统计表][device] 给出每个版本的中位数、分轮结果和区间。[编译对照表][adapter] 给出完整用例名、
+分块、哈希、循环位置和操作计数。11 个用例共 12 个 kernel，GroupNorm 单独生成了归约和逐元素两个 kernel。
+
+**四个版本的 `.ttadapter` 全都相同的有 5 例**，即 LN 5036、LN 8191、`groupnorm_large`、
+`full_reduction` 和 `var_257`。逐项比较时，无论另一项开关处于什么状态，51565 改变文件的都是同样
+4 例，51564 改变文件的都是同样 5 例。两篇专文逐项对照时，另一项均保持开启。
+
+### 实验环境、计时和精度
+
+- **环境**　2026-12-14，NPU_A5 容器，Ascend950PR_9579，物理卡 0 映射为逻辑卡 0。
+  Conda `pta_213_case`，Python 3.11.15，PyTorch 2.13.0+cpu，torch_npu 2.13.0.dev20261129，
+  Triton Ascend 3.6.0，CANN 9.3.0-beta.1。独立加载目标提交的 `torch_npu/_inductor`。
+- **生成**　复用 [test_welford_norm_perf_npu.py][perf-script] 的输入和 forward，固定种子 42。
+  `TORCHINDUCTOR_NPU_BACKEND=default`、`TORCHINDUCTOR_ENABLE_WELFORD=1`、
+  `TORCHINDUCTOR_ENABLE_LAYERNORM_V4=0`。仅两例补充测试关闭 persistent 和 split reduction。
+  各版本沿用 `on` 自动选中的分块与启动参数。主实验全程启用 Welford。
+- **文件**　用 `output_code_0.py` 里 `async_compile.triton` 的源码匹配实测缓存，再沿
+  `.ttir` 的源码位置找到同目录的 `.ttadapter`。逐字节比较原文件，不消除变量名和空白差异。
+  [编译对照表][adapter] 的 `same_as_on` 后缀列中 1 表示相同，0 表示不同。DSL 行号从内嵌源码首行计，
+  与整个 wrapper 的行号不同。`.ttadapter` 是中间表示，文件相等本身不能证明最终二进制相等。
+- **计时**　预热后在同一进程中对相同输入随机交错执行各版，每轮 24 组，共 3 轮。
+  使用 `torch_npu.profiler` 的 `PipeUtilization`，按 HostToDevice 关联到
+  `kernel_details.csv`，将一次 forward 中各 kernel 的 `Duration(us)` 相加，不计主机时间和编译。
+  GroupNorm 的两个 kernel 分开记录，主表取总和，归约单独耗时见 [设备统计表][device] 的 `Welford` 行。
+- **统计与精度**　对 72 个配对差有放回重采样 4000 次，取中位数分布两端各 2.5% 的分位点。
+  FP32 用 `atol=1e-4, rtol=1e-3`，FP16 用 `atol=3e-3, rtol=2e-3`。除 LN 8191 外，
+  主实验其余 10 例均通过数值对照。结论仅覆盖这些形状、编译版本与所选分块。
+
+**精度例外。** [LN 8191][tail] 使用 `10000 + randn` 的输入，四个主实验版本之间最大绝对差为 0，
+但与 eager 相比最大绝对差约 **0.0007555**，约 **2.08%** 元素超过本次 FP32 校验阈值。
+复测时仅对该例允许 `on` 在最大绝对差不超过 `8e-4` 时继续计时，其余三版逐一与 `on` 比较。
+该例保留性能数据，未计入精度通过。现有结果无法把该偏差归因于这两个开关。
+
+当前脚本的 [`WELFORD_COLLECT_TTADAPTER=1`][collector] 用于收集最终选中分块的产物。
+该开关不会自动生成 `off_mask`、`off_rsqrt`、`off_both` 或 `off_full_path`，复测时需要按上述条件分别构造对照。
 
 [pr]: https://gitcode.com/Ascend/pytorch/pull/51564
 [base]: https://gitcode.com/Ascend/pytorch/blob/530ca48d9d917d2eabf28181be251d7554335e8d/torch_npu/_inductor/codegen/triton.py#L4135
@@ -403,7 +605,6 @@ GroupNorm 的耗时包括归约与逐元素两个 kernel。按文件逐字节核
 [result-masks]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4553
 [emit]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4964
 [where]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4665
-[examples]: welford-mask-where-pr51564.html
 [guard]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4639
 [finalize]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4345
 [contiguous]: https://gitcode.com/luqichao/pytorch_new/blob/7880f4412e3d6d14acadecc43c4982df0aea5191/torch_npu/_inductor/codegen/triton.py#L4050
@@ -418,5 +619,23 @@ GroupNorm 的耗时包括归约与逐元素两个 kernel。按文件逐字节核
 [collector]: https://github.com/limbochao/torch-learn/blob/36647b08f18d9342f696cb63266aeab1f700758b/scripts/tests/welford/README.md#L109
 [device]: assets/welford-ttadapter-pr51564-pr51565/device.csv
 [adapter]: assets/welford-ttadapter-pr51564-pr51565/ttadapter.csv
-[study]: welford-ttadapter-pr51564-pr51565.html
 [moments]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L4499
+[parent]: https://gitcode.com/Ascend/pytorch/pull/51190/diffs
+[proof-origin]: https://gitcode.com/luqichao/pytorch_new/commit/3cae74a44c14d2ea9e0f4ab37451bab06c0a50fc
+[where-origin]: https://gitcode.com/luqichao/pytorch_new/commit/d60bd7778cefc80b1b06ba76b6973a45f0c8cd4d
+[old]: ../../../issue-logs/codegen/welford-divisible-mask-and-shared-where.html
+[recorder]: https://github.com/limbochao/torch-learn/blob/0e5c525733ed3cad0476e1a1c542f87549d181b9/scripts/tools/autotune_tiling.py#L44
+[rsqrt]: welford-rsqrt-pr51565.html
+[branch]: https://gitcode.com/luqichao/pytorch_new/tree/perf/welford_upper_4096
+[pr65]: https://gitcode.com/Ascend/pytorch/pull/51565
+[head65]: https://gitcode.com/luqichao/pytorch_new/commit/308cf85ccbf86762b43175b12c41ab1c82b3e576
+[p5]: https://gitcode.com/luqichao/pytorch_new/commit/3ec87f688db867570ebe5d3143b0af957b104f7d
+[static]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L2721
+[tail]: https://github.com/limbochao/torch-learn/blob/c3439dbf79e3bb03854afc42f1b8e12e4dec1505/scripts/tests/welford/test_welford_norm_perf_npu.py#L506
+[qian]: https://github.com/limbochao/torch-learn/blob/c3439dbf79e3bb03854afc42f1b8e12e4dec1505/scripts/tests/welford/test_welford_norm_perf_npu.py#L2625
+[ad]: https://github.com/limbochao/torch-learn/blob/c3439dbf79e3bb03854afc42f1b8e12e4dec1505/scripts/tests/welford/test_welford_norm_perf_npu.py#L2702
+[branch-mask]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L522
+[branch-where]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L4970
+[branch-share]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L4892
+[branch-full]: https://gitcode.com/luqichao/pytorch_new/blob/4f2f9c886293ac6212a3f943ec649f205832c053/torch_npu/_inductor/codegen/triton.py#L4331
+[perf-basic]: https://github.com/limbochao/torch-learn/blob/c3439dbf79e3bb03854afc42f1b8e12e4dec1505/scripts/tests/welford/test_welford_norm_perf_npu.py#L317
