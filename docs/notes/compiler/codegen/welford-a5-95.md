@@ -21,12 +21,12 @@ title: A5 Inductor Welford 优化与 85 例验收
 | 提交 | 改动 | 证据 |
 | --- | --- | --- |
 | [ef79a52d42][c1] | [单程序全归约共享计数][full] | 8192 个元素分 8 次处理，循环的第三个向量状态变为标量 |
-| [5ea0f2514d][c2] | 将逐点计算的循环对齐到 Welford 归约域 | GroupNorm 从两个核合为一个 |
-| [d29ce64069][c3] | 重排前折叠可合并的连续维 | QCV3 双 LayerNorm 从三个核降为两个 |
-| [a7ffb5c00e][c4] | 宽归约候选用交错事件计时选块 | modelA 定向对照从 43.028 降至 30.411 |
-| [3bbcef6d03][c5] | 在原有候选之外补充整除块 | InstanceNorm 从 16×256 改为 2×6400 |
-| [efcbbd9a9b][c6] | 对非对齐列向量跨行复用加载 | 374×5036 的参数拷贝移到行循环前 |
-| [d5c75238ea][tip] | 对齐宽度也允许整行预加载 | 1216×8192 从 21.814 降至 17.583 |
+| [5ea0f2514d][c2] | [将逐点计算的循环对齐到 Welford 归约域][view] | GroupNorm 从两个核合为一个 |
+| [d29ce64069][c3] | [重排前折叠可合并的连续维][fold] | QCV3 双 LayerNorm 从三个核降为两个 |
+| [a7ffb5c00e][c4] | [宽归约候选用交错事件计时选块][timing] | modelA 定向对照从 43.028 降至 30.411 |
+| [3bbcef6d03][c5] | [在原有候选之外补充整除块][divisors] | InstanceNorm 从 16×256 改为 2×6400 |
+| [efcbbd9a9b][c6] | [对非对齐列向量跨行复用加载][preload] | 374×5036 的参数拷贝移到行循环前 |
+| [d5c75238ea][tip] | [对齐宽度也允许整行预加载][aligned] | 1216×8192 从 21.814 降至 17.583 |
 
 整除候选能让已有的整块分支在更多静态形状上生效。仅化简非整除路径的
 `promote_to_tensor` 表达式，早期对照未见对应的后端 IR 改变，未保留该实验。
@@ -73,7 +73,7 @@ title: A5 Inductor Welford 优化与 85 例验收
 每例重置随机种子 42，同一份脚本生成的输入分别执行 eager 和 `torch.compile`，
 核对输出结构、形状、类型，再用 `torch.isclose` 逐元素比较。基础 5 例的 `rtol` 和 `atol`
 都取 1e-5，集成 FP16 取 1e-2，集成 FP32 取 1e-3，QCV3 双归约取 5e-2。
-这项独立检查没有改动性能脚本或性能阈值。
+误差阈值参考[基础用例][basic]和[集成用例][int]的数值检查。原始性能脚本和性能阈值保持不变。
 
 `tail_block` 在 FP32 下用 10000 附近的输入做长度为 8191 的 LayerNorm。
 每次比较均有 67,100,672 个元素。基线相对 eager 超差 19,302,261 个，
@@ -91,14 +91,14 @@ title: A5 Inductor Welford 优化与 85 例验收
 
 ## 验收口径与复现
 
-使用[原始性能脚本][script]，SHA-256 为
+使用[原始性能脚本][perf]，SHA-256 为
 `f5a62b9714d29cf792c22c1bfe503e9fbdb7b880f3a3c61ada4494b9e40ab36c`。
 脚本开启 Welford 并关闭 LayerNorm V4。每个 forward 的设备耗时为
 `op_statistic.csv` 中全部算子 `Total Time(us)` 之和除以 10，
 另用 `kernel_details.csv` 核对次数、流和总时长。多核用例累加整个 forward。
 候选选择使用的 Event 时间不参与验收。
 
-目标为比值至少 95%。[脚本断言][assert]要求 Inductor 耗时不超过 eager 的 1.05 倍，
+目标为比值至少 95%。[脚本断言][cmp]要求 Inductor 耗时不超过 eager 的 1.05 倍，
 相当于比值至少 95.238095%。分别统计这两个条件，保留采样不完整和异常结果。
 
 A5 容器使用 `pta_213_case`，Python 3.11.15、PyTorch 2.13.0+cpu、
@@ -136,5 +136,13 @@ python -m pytest -s -v --tb=short --disable-warnings test_welford_norm_perf_npu.
 [tip]: https://gitcode.com/luqichao/pytorch_new/commit/d5c75238eaff07316d441b18dbeeef154bc40115
 [issue]: ../../../issue-logs/codegen/welford-a5-bishengir-flatten.html
 [full]: welford-a5-full-reduction.html
-[script]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py
-[assert]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L400
+[perf]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py
+[cmp]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L400
+[view]: welford-a5-view.html
+[fold]: welford-a5-fold.html
+[timing]: welford-a5-timing.html
+[divisors]: welford-a5-divisors.html
+[preload]: welford-a5-preload.html
+[aligned]: welford-a5-aligned.html
+[basic]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_matrix.py#L46
+[int]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_matrix.py#L386

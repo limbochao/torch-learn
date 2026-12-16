@@ -92,11 +92,11 @@ for mb in False True; do
 done
 ```
 
-编译选项可在 [NPUCachingAutotuner 的选项传递][options] 和该环境
+编译选项可在 [NPUCachingAutotuner 的选项传递][opts] 和该环境
 `triton/backends/ascend/compiler.py` 的 `enable_flatten` 分支核对。
 回归时应确保默认展平下三份输入都能编译，再验证实际输出精度及完整 forward 耗时。
 只要默认配置仍崩溃，就不能据关闭展平后的成功结果判定底层问题已修复。
 
 [study]: ../../notes/compiler/codegen/welford-a5-95.html
-[preload]: https://gitcode.com/luqichao/pytorch_new/commit/efcbbd9a9b2652ce528106229236625506a7317f
-[options]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/torch_npu/_inductor/runtime/triton_heuristics.py#L1151
+[preload]: ../../notes/compiler/codegen/welford-a5-preload.html
+[opts]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/torch_npu/_inductor/runtime/triton_heuristics.py#L1151

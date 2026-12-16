@@ -59,7 +59,7 @@ A5 定向复测为 2.626 µs，同轮 eager 为 2.705 µs。
 
 运行 `test/_inductor/test_reduction_mask_codegen.py` 的
 `test_full_welford_split_axis_is_a_single_program`，同时检查运行时块和生成条件。
-再运行[性能脚本][script]的 `test_TC_FULL_PERF_001_full_reduction_perf`，
+再运行[性能脚本][perf]的 `test_TC_FULL_PERF_001_full_reduction_perf`，
 对照实际分块、程序数、循环状态和两个输出。若以后允许一个归约轴被多个程序共享，
 必须重新检查上述起点和计数证明。
 
@@ -68,4 +68,4 @@ A5 定向复测为 2.626 µs，同轮 eager 为 2.705 µs。
 [commit]: https://gitcode.com/luqichao/pytorch_new/commit/ef79a52d426b241d3317e85401dd650782505c6f
 [code]: https://gitcode.com/luqichao/pytorch_new/blob/ef79a52d42/torch_npu/_inductor/runtime/triton_heuristics.py#L3528
 [guard]: https://gitcode.com/luqichao/pytorch_new/blob/ef79a52d42/torch_npu/_inductor/codegen/triton.py#L4303
-[script]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L582
+[perf]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L582
