@@ -29,6 +29,18 @@ title: 问题定位日志
   <span class="tl-badge">NPU</span>
 </div>
 
+### [A5 上单行 Welford 的 BiShengIR 编译崩溃](codegen/welford-a5-bishengir-flatten.html)
+
+固定 4226、5036 和 8192 列的输入，对照展平与多缓冲开关，给出独立编译命令和回归条件。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Welford</span>
+  <span class="tl-badge">NPU</span>
+</div>
+
 ### [A5 上 Welford 融合 LayerNorm 的跨行块读取](codegen/welford-periodic-load-a5.html)
 
 用生成的 DSL 和 profiler 数据定位跨物理行读取的回退，验证整周期块读在相同输入下的性能和 codegen 适用条件。

@@ -41,6 +41,10 @@ title: 学习笔记
       <p>对照 11 例设备耗时与编译产物，用 Triton Ascend 源码和逐步编译结果说明外提条件，另看 85 例对照和均值复用。</p>
     </div>
     <div>
+      <a href="compiler/codegen/welford-a5-95.html">A5 Inductor Welford 优化与 85 例验收</a>
+      <p>从 16 个慢例回看融合、整除分块和参数复用，分别核对设备耗时、采样完整性与数值误差。</p>
+    </div>
+    <div>
       <a href="compiler/codegen/gpu-config-npu-impact.html">GPU 配置在 Ascend NPU 中的影响</a>
       <p>补全 48 项配置的默认状态、功能与性能影响，标明 NPU 不支持项及 FakeTensor、NPUGraph 的实际生效条件。</p>
     </div>
