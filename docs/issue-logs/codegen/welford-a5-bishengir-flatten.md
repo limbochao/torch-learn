@@ -101,6 +101,6 @@ done
 回归时应确保默认展平下三份输入都能编译，再验证实际输出精度及完整 forward 耗时。
 只要默认配置仍崩溃，就不能据关闭展平后的成功结果判定底层问题已修复。
 
-[study]: ../../notes/compiler/codegen/welford-a5-95.html
-[preload]: ../../notes/compiler/codegen/welford-a5-preload.html
+[study]: ../../notes/compiler/codegen/welford-a5-95.md
+[preload]: ../../notes/compiler/codegen/welford-a5-preload.md
 [opts]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/torch_npu/_inductor/runtime/triton_heuristics.py#L1151

@@ -4,7 +4,10 @@ title: A5 宽 Welford 归约的候选计时和运行时分块选择
 
 # A5 宽 Welford 归约的候选计时和运行时分块选择
 
-[提交 a7ffb5c00e][commit] 改变自动调优阶段对候选配置的排序方法。
+[A5 Welford 七项优化][study] · 第 4 项 · [提交 a7ffb5c00e][commit]
+
+**作用是改善宽归约的运行时分块选择。** 调优器交错运行候选，用每个候选五次计时的中位数排序，
+降低单次异常延迟对选择的影响。
 同一份编译结果可以用不同的运行时 `BLOCK` 启动，
 即使后端中间表示完全一致，分给各个程序的行数也可能不同。
 
@@ -20,13 +23,17 @@ title: A5 宽 Welford 归约的候选计时和运行时分块选择
 | 原路径 | 36 | 43.028 µs | 32.841 µs | 76.32% |
 | 交错计时 | 56 | 30.411 µs | 32.890 µs | 108.15% |
 
-每批采到 10 个 Inductor 核和 20 个 eager 核。两边都用完整 forward 的设备时间。
+每种模式各统计 10 次完整 forward，Inductor 平均耗时下降约 29.3%。
 这里观测到的是运行时分核和性能同时变化，单凭 `Block Num` 无法还原所有启动参数。
+
+七项合入后的全量验收中，modelA 仍启动 56 个程序，但[整除候选][divisors]让片上形状从
+2×4096 变为 2×8192。Inductor 为 21.244 µs，eager 为 34.804 µs，比值为 163.83%。
+要单独观察计时方法的影响，应看上表中编译结果相同的两行。
 
 ## 计时在什么时候生效
 
-[配置生成][wide] 先要求向量化 Welford、普通非持久化归约，
-再用 `_is_wide_welford` 检查以下条件。
+早期实验 `ev_a` 在向量化、非持久化 Welford 路径上检查行轴是否分核以及归约长度。
+[提交中的配置生成][wide]将适用范围收紧，用 `_is_wide_welford` 检查以下条件。
 
 - Ascend 950，SIMD 类型，未启用分组或 combo 子核，没有要求禁用线性块重映射的标志。
 - 各轴静态值与传入长度一致且为正，行轴参与分核。仅有一到两个归约轴，均可分块且不参与分核。
@@ -72,9 +79,10 @@ B 使用另外五段。每个候选取中位数，单位保持毫秒。
 Event 仅用于选择配置。上述设备耗时不包含编译和调优的时间，不能据此推断冷启动耗时。
 
 [commit]: https://gitcode.com/luqichao/pytorch_new/commit/a7ffb5c00e7f80e4cf1724b2cacd5ea460a515ef
+[divisors]: welford-a5-divisors.md
 [wide]: https://gitcode.com/luqichao/pytorch_new/blob/a7ffb5c00e/torch_npu/_inductor/runtime/triton_heuristics.py#L4208
 [batch]: https://gitcode.com/luqichao/pytorch_new/blob/a7ffb5c00e/torch_npu/_inductor/runtime/triton_heuristics.py#L1557
 [event]: https://gitcode.com/luqichao/pytorch_new/blob/a7ffb5c00e/torch_npu/_inductor/runtime/triton_heuristics.py#L4389
 [plan]: https://gitcode.com/luqichao/pytorch_new/blob/a7ffb5c00e/torch_npu/_inductor/runtime/triton_heuristics.py#L1646
 [test]: https://gitcode.com/luqichao/pytorch_new/blob/a7ffb5c00e/test/_inductor/test_welford_autotune.py#L13
-[study]: welford-a5-95.html
+[study]: welford-a5-95.md

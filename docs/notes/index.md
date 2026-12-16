@@ -41,8 +41,24 @@ title: 学习笔记
       <p>对照 11 例设备耗时与编译产物，用 Triton Ascend 源码和逐步编译结果说明外提条件，另看 85 例对照和均值复用。</p>
     </div>
     <div>
-      <a href="compiler/codegen/welford-a5-95.html">A5 Inductor Welford 优化与 85 例验收</a>
-      <p>从 16 个慢例回看融合、整除分块和参数复用，分别核对设备耗时、采样完整性与数值误差。</p>
+      <a href="compiler/codegen/welford-a5-95.html">A5 Inductor Welford 七项优化与 85 例验收</a>
+      <p>对照各项的代码变化、完整 forward 的设备耗时和全量结果。</p>
+      <p>
+        归约与融合 ·
+        <a href="compiler/codegen/welford-a5-full-reduction.html">全归约共享计数</a> ·
+        <a href="compiler/codegen/welford-a5-view.html">GroupNorm 后处理融合</a> ·
+        <a href="compiler/codegen/welford-a5-fold.html">QCV3 合并连续维</a>
+      </p>
+      <p>
+        分块与调优 ·
+        <a href="compiler/codegen/welford-a5-timing.html">交错计时选块</a> ·
+        <a href="compiler/codegen/welford-a5-divisors.html">补充整除候选</a>
+      </p>
+      <p>
+        参数跨行复用 ·
+        <a href="compiler/codegen/welford-a5-preload.html">非对齐列宽</a> ·
+        <a href="compiler/codegen/welford-a5-aligned.html">对齐列宽</a>
+      </p>
     </div>
     <div>
       <a href="compiler/codegen/gpu-config-npu-impact.html">GPU 配置在 Ascend NPU 中的影响</a>

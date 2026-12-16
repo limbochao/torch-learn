@@ -4,18 +4,60 @@ title: A5 Inductor Welford 优化与 85 例验收
 
 # A5 Inductor Welford 优化与 85 例验收
 
-2026-12-16 选定[性能分支][branch]的 [d5c75238ea][tip] 作为验收版本。
-基于[回退 PR 51565 后的分支][base]新增 7 个独立提交，沿用 PR 51564 的整块优化。
+2026-12-16 在 A5 上验证了 [`perf/welford-npu-95`][branch] 的 [d5c75238ea][tip]。
+从[回退 PR 51565 后的基线][base]出发，保留 PR 51564 的整块优化，新增七项改动。
 
-**达到 eager 95% 的用例从 69/85 增至 80/85，尚未全数达标。** 原脚本耗时 36 分 59 秒，
-5 例低于 95%，另有 2 例虽然断言通过，但 profiler 少采了 1 次。
-同时满足采样次数核查与脚本断言的有 78 例。
+**85 例中，78 例设备记录完整且达标，5 例未达标，2 例记录不全。**
+按原脚本输出，达到 eager 95% 的用例从 69 例增至 80 例，其中 2 例的比值不可靠。
+下文比较一次完整 forward 的设备耗时，性能比值为 **同轮 eager 耗时 ÷ Inductor 耗时**，越高越好。
 
-[85 例基线与验收明细][results] · [7 例独立复测][reruns] · [底层编译器问题][issue]
+[85 例基线与验收明细][results] · [7 例独立复测][reruns] · [BiShengIR 编译问题][issue]
 
-针对 5 个失败项和 2 个漏采项，在同一版本上独立复测三轮，脚本通过数依次为
-**4/7、6/7、5/7**。其中 1 例连续三轮通过且采样次数完整。
-复测还有 1 条采样次数异常。
+## 七项优化分别解决了什么
+
+每行的第一列链接到该项的代码路径、生成结果和验证方法。最后一列链接到对应的独立提交。
+
+| 分项文档 | 原因与改动 | 选中配置或生成代码的变化 | 提交 |
+| --- | --- | --- | --- |
+| [1. 全归约共享计数][full] | 单个程序按整除块覆盖归约轴时，各位置处理的元素数相同 | 1024 个 FP32 计数缩为 1 个标量 | [ef79a52d42][c1] |
+| [2. 对齐逐点循环][view] | 将 GroupNorm 后处理改写到归约的循环范围，让调度器识别同一组统计量 | 归约和逐点计算从 2 个核合为 1 个 | [5ea0f2514d][c2] |
+| [3. 先合并连续维][fold] | QCV3 的视图无法直接拆分，先合并连续维再按第 2 项重排 | 第一层吸收后处理，整个 forward 从 3 个核减至 2 个 | [d29ce64069][c3] |
+| [4. 交错计时选块][timing] | 轮流运行各候选，用 5 轮 NPU Event 耗时的中位数排序 | modelA 编译结果相同，启动的程序数从 36 变为 56 | [a7ffb5c00e][c4] |
+| [5. 补充整除分块][divisors] | 在原筛选后补充整行和等分候选，减少归约分段 | InstanceNorm 从 16×256 改为 2×6400，每行从 25 段减至 1 段 | [3bbcef6d03][c5] |
+| [6. 非对齐列宽预加载][preload] | 列数不能被 8 整除时，让多行复用同一份权重和偏置 | 374×5036 的两次参数拷贝移出行循环 | [efcbbd9a9b][c6] |
+| [7. 对齐列宽预加载][aligned] | 列数能被 8 整除时也允许复用，保留分段候选 | 1216×8192 从半行 2×4096 改为整行 1×8192 | [d5c75238ea][tip] |
+
+## 每项改动对应的实测效果
+
+下表每项选一个有编译产物或调优记录可核对的用例。耗时单位为 µs，按完整 forward 统计。
+**降幅**比较两批 Inductor 耗时，计算为 `1 − 定向耗时 / 对照耗时`。
+**定向比值**和**全量比值**各自使用同一轮的 eager。全量列来自七项合入后的独立验收。
+
+| 编号与代表用例 | Inductor 对照 → 定向 | 降幅 | 定向比值 | 全量比值 |
+| --- | ---: | ---: | ---: | ---: |
+| [1. full_reduction][full] | 3.035 → 2.225 | 26.7% | 约 116.3% | 115.36% |
+| [2. groupnorm_large][view] | 7.545 → 4.506 | 40.3% | 约 128.3% | 134.09% |
+| [3. QCV3 双 LayerNorm][fold] | 6967.262 → 4570.569 | 34.4% | 127.81% | 132.80% |
+| [4. modelA_bs18][timing] | 43.028 → 30.411 | 29.3% | 108.15% | 163.83% |
+| [5. instancenorm][divisors] | 20.708 → 6.844 | 66.9% | 244.90% | 234.19% |
+| [6. 374×5036][preload] | 11.654 → 6.768 | 41.9% | 113.65% | **6.69%** |
+| [7. 1216×8192][aligned] | 21.814 → 17.583 | 19.4% | 138.79% | 143.35% |
+
+各行使用的对照批次不同，各项降幅不能相加。第 1、2、4 项的早期实验验证了实现思路，
+最终提交又收紧了适用条件。评估分支当前表现时，应看最右侧的全量结果。
+
+- 第 1、2 项分别取基线与早期单项实验 `full1_run`、`fr2_run`。定向比值由分项文档保留的
+  三位小数耗时换算。两批使用的卡和运行时间不同，降幅包含环境差异。
+- 第 3、5 项比较基线与前六项合入的 `focus1`。可以从产物确认消除了独立逐点核或减少了归约分段，
+  34.4% 和 66.9% 是多项合入后的观测值，无法从中分离出单个提交的耗时贡献。
+- 第 4 项比较同一张卡上的原计时与交错计时。后续第 5 项又让 modelA 选到 2×8192，
+  所以全量的 163.83% 包含分块变化。
+- 第 6 项比较 `head_perf` 与 `preload_perf`。374×5036 定向通过，全量降到 6.69%，
+  三轮独立复测又均通过。详见下文的耗时分布，不能据此承诺稳定提速。
+- 第 7 项比较相邻提交的 `focus1` 与 `focus2`。1216 行和 4854 行选中整行，
+  5184 行和 5856 行仍选半行。后两例没有用到新增的预加载。
+
+## 从定向验证到全量验收
 
 原始 85 例中有 16 例低于 eager 的 95%。前 6 项优化合入后，
 16 例定向测试有 15 例通过，余下 1 例出现 eager 漏采。第 7 项合入后定向测了 5 例，
@@ -24,19 +66,7 @@ title: A5 Inductor Welford 优化与 85 例验收
 性能脚本只检查耗时。额外的数值对照中 15/16 例通过，`tail_block` 在基线和验收版本
 均未通过严格的 FP32 检查。下文给出同一批输入与 FP64 的对照。
 
-## 改动及直接证据
-
-时间单位均为 µs。下表用于定位每个提交解决的具体问题，各阶段耗时不能相加推算最终收益。
-
-| 提交 | 改动 | 证据 |
-| --- | --- | --- |
-| [ef79a52d42][c1] | [单程序全归约共享计数][full] | 8192 个元素分 8 次处理，循环的第三个向量状态变为标量 |
-| [5ea0f2514d][c2] | [将逐点计算的循环对齐到 Welford 归约域][view] | GroupNorm 从两个核合为一个 |
-| [d29ce64069][c3] | [重排前折叠可合并的连续维][fold] | QCV3 双 LayerNorm 从三个核降为两个 |
-| [a7ffb5c00e][c4] | [宽归约候选用交错事件计时选块][timing] | modelA 定向对照从 43.028 降至 30.411 |
-| [3bbcef6d03][c5] | [在原有候选之外补充整除块][divisors] | InstanceNorm 从 16×256 改为 2×6400 |
-| [efcbbd9a9b][c6] | [对非对齐列向量跨行复用加载][preload] | 374×5036 的参数拷贝移到行循环前 |
-| [d5c75238ea][tip] | [对齐宽度也允许整行预加载][aligned] | 1216×8192 从 21.814 降至 17.583 |
+### 未保留的尝试与底层问题
 
 整除候选能让已有的整块分支在更多静态形状上生效。仅化简非整除路径的
 `promote_to_tensor` 表达式，早期对照未见对应的后端 IR 改变，未保留该实验。
@@ -48,7 +78,7 @@ title: A5 Inductor Welford 优化与 85 例验收
 [BiShengIR 复现和开关对照][issue] 记录了 12 次编译结果。当前仅对预加载候选关闭展平，
 底层故障仍需编译器侧分析。
 
-## 16 个原始慢例
+### 16 个原始慢例
 
 表中各列为同一批次的 **eager 耗时 ÷ Inductor 耗时 × 100%**，越高越好。
 基线取自 `result_revert_51565/perf_summary.csv`，物理卡 5。
@@ -80,7 +110,7 @@ title: A5 Inductor Welford 优化与 85 例验收
 
 ## 首次全量验收
 
-| 用例来源 | 数量 | ≥95% | 通过脚本断言 | 其中通过且次数完整 |
+| 用例来源 | 数量 | 脚本比值 ≥95% | 通过脚本断言 | 其中通过且记录完整 |
 | --- | ---: | ---: | ---: | ---: |
 | 原来未达标 | 16 | 13 | 13 | 13 |
 | 原来达标 | 69 | 67 | 67 | 65 |
@@ -88,24 +118,29 @@ title: A5 Inductor Welford 优化与 85 例验收
 
 在 A5 工作目录中，正式运行的结果目录为
 `acceptance/result_20261216_113727_512472`。阶段总结推送前启动的那轮在 3 例完成后停止，
-未使用其数据。正式运行重新启动 pytest，收集并执行了全部 85 例。
+未使用其数据。正式运行重新启动 pytest，收集并执行了全部 85 例，耗时 36 分 59 秒。
 [完整表][results]逐项保留两次测试的 Inductor 和 eager 耗时、性能比值、核调用次数与两种判定。
 重新从两批各 85 份 profiler 输出计算得到的耗时和比值都与脚本 CSV 一致。
 
-### 五例失败和两例漏采
+### 五例未达标和两例设备记录不全
 
-耗时单位为 µs，次数为 10 次采样期内 Inductor / eager 核调用数。
-双 LayerNorm 在 eager 中调用两次，因而 10 / 20 可以是完整采样。
+两种模式各测 **10 次完整 forward**，表中为单次 forward 的平均设备耗时，单位为 µs。
+例如 [QCV3 的 2192 行用例][qcv]在 eager 中一次 forward 包含两次 LayerNorm，
+两个算子的耗时都计入同一个样本。用 824.156 µs 的设备总耗时除以 10，得到每次约 82.416 µs。
 
-| 用例 | Inductor | eager | 比值 | 次数 | 判定 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| QCV3 2192 行 | 155.150 | 82.416 | 53.12% | 10 / 20 | 未达标 |
-| 5184 行 | 340.846 | 99.341 | 29.15% | 10 / 10 | 未达标 |
-| M374_N4544 | 5.893 | 17.745 | 301.13% | 10 / 9 | eager 漏采 |
-| M374_N5036 | 111.682 | 7.466 | 6.69% | 10 / 10 | 未达标 |
-| M361_N4924 | 8.031 | 7.267 | 90.49% | 10 / 10 | 未达标 |
-| M199_N4544 | 97.901 | 5.793 | 5.92% | 10 / 10 | 未达标 |
-| M199_N8976 | 8.107 | 8.005 | 98.75% | 9 / 10 | Inductor 漏采 |
+| 用例 | Inductor | eager | 同轮比值 | 判定 |
+| --- | ---: | ---: | ---: | --- |
+| QCV3 2192 行 | 155.150 | 82.416 | 53.12% | 未达标 |
+| 5184 行 | 340.846 | 99.341 | 29.15% | 未达标 |
+| M374_N5036 | 111.682 | 7.466 | 6.69% | 未达标 |
+| M361_N4924 | 8.031 | 7.267 | 90.49% | 未达标 |
+| M199_N4544 | 97.901 | 5.793 | 5.92% | 未达标 |
+| M374_N4544 | 5.893 | 17.745 | 301.13% | eager 少一条设备记录，无法判定 |
+| M199_N8976 | 8.107 | 8.005 | 98.75% | Inductor 少一条设备记录，无法判定 |
+
+后两行保留脚本原值。对应模式每次 forward 只启动一个核，两份导出的 CSV 都只找到 9 条记录，
+[统计代码][sum]仍按 10 次求均值。[采集循环][sync]在每次 forward 后同步设备，再调用 `prof.step()`。
+同步保证已下发任务执行完毕，导出记录仍需单独核查。原验收未保存完整 trace，无法确定这两次丢失记录的原因。
 
 对照各次 `kernel_details.csv`、`debug_trace/*.ttadapter` 和同时段的设备状态，可见以下差异。
 
@@ -125,6 +160,7 @@ title: A5 Inductor Welford 优化与 85 例验收
 三次均使用物理 2，每轮建立空目录、独立启动 pytest，按首次全量的先后顺序运行这 7 例。
 使用与全量相同的测试文件，通过 pytest 参数化用例名选取，未改变采样次数。
 [复测明细][reruns]保留每一轮的双边耗时、调用次数、归约张量形状和程序数。
+三轮脚本通过数依次为 **4/7、6/7、5/7**，第二轮有一例通过但设备记录不全。
 
 | 用例 | 第 1 轮 | 第 2 轮 | 第 3 轮 |
 | --- | ---: | ---: | ---: |
@@ -228,9 +264,9 @@ title: A5 Inductor Welford 优化与 85 例验收
 
 使用[原始性能脚本][perf]，SHA-256 为
 `f5a62b9714d29cf792c22c1bfe503e9fbdb7b880f3a3c61ada4494b9e40ab36c`。
-脚本开启 Welford 并关闭 LayerNorm V4。每个 forward 的设备耗时为
-`op_statistic.csv` 中全部算子 `Total Time(us)` 之和除以 10，
-另用 `kernel_details.csv` 核对次数、流和总时长。多核用例累加整个 forward。
+脚本开启 Welford 并关闭 LayerNorm V4。每种模式预热 5 次，在采集窗口内运行 10 次 forward。
+单次设备耗时等于 `op_statistic.csv` 中全部算子 `Total Time(us)` 之和除以 10。
+核调用数只用于与 `kernel_details.csv` 和生成代码交叉核查采集完整性，另核对执行流和总时长。
 候选选择使用的 Event 时间不参与验收。
 
 目标为比值至少 95%。[脚本断言][cmp]要求 Inductor 耗时不超过 eager 的 1.05 倍，
@@ -270,16 +306,19 @@ python -m pytest -s -v --tb=short --disable-warnings test_welford_norm_perf_npu.
 [c5]: https://gitcode.com/luqichao/pytorch_new/commit/3bbcef6d03ef4d1c41fa48db706b41a1ff4bfbc9
 [c6]: https://gitcode.com/luqichao/pytorch_new/commit/efcbbd9a9b2652ce528106229236625506a7317f
 [tip]: https://gitcode.com/luqichao/pytorch_new/commit/d5c75238eaff07316d441b18dbeeef154bc40115
-[issue]: ../../../issue-logs/codegen/welford-a5-bishengir-flatten.html
-[full]: welford-a5-full-reduction.html
+[issue]: ../../../issue-logs/codegen/welford-a5-bishengir-flatten.md
+[full]: welford-a5-full-reduction.md
 [perf]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py
+[sync]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L269
+[sum]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L326
+[qcv]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L691
 [cmp]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L400
-[view]: welford-a5-view.html
-[fold]: welford-a5-fold.html
-[timing]: welford-a5-timing.html
-[divisors]: welford-a5-divisors.html
-[preload]: welford-a5-preload.html
-[aligned]: welford-a5-aligned.html
+[view]: welford-a5-view.md
+[fold]: welford-a5-fold.md
+[timing]: welford-a5-timing.md
+[divisors]: welford-a5-divisors.md
+[preload]: welford-a5-preload.md
+[aligned]: welford-a5-aligned.md
 [basic]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_matrix.py#L46
 [int]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_matrix.py#L386
 [results]: assets/welford-a5-95/acceptance.csv

@@ -4,9 +4,15 @@ title: A5 上把 GroupNorm 的逐点计算并入 Welford 归约
 
 # A5 上把 GroupNorm 的逐点计算并入 Welford 归约
 
-[提交 5ea0f2514d][commit] 在第一次垂直融合检查失败时，尝试用归约的循环范围表达消费者。
+[A5 Welford 七项优化][study] · 第 2 项 · [提交 5ea0f2514d][commit]
+
+**作用是消除 GroupNorm 中独立的逐点核。** 第一次垂直融合检查失败时，尝试用归约的循环范围表达消费者。
 垂直融合指把写出数据的生产者和读取这些数据的消费者放进同一个 kernel。
 这里生产者计算分组统计量，消费者对输入做标准化、乘权重并加偏置。
+
+在 `groupnorm_large` 上，重排后每次 forward 从两个核合为一个。
+Inductor 耗时从 7.545 降至 4.506 µs，下降约 40.3%，相当于同轮 eager 性能的约 128.3%。
+另一个用例 `groupnorm` 也合成了一个核，但此时仍低于目标，需要继续优化分块。
 
 ## 同一组统计量为什么匹配不上
 
@@ -57,17 +63,20 @@ op3.group.iteration = ((16, 8, 16, 576), 1)
 ## 性能拆解
 
 下表是完整 forward 的设备耗时，单位为 µs，每格按 **Inductor / 同轮 eager** 排列。
-基线和两批定向实验的运行时间不同，保留各自的 eager 对照。
+基线、两批定向实验和全量验收各自保留同轮的 eager 对照。
+对照早期 `fr2` 代码，[最终入口][entry]增加了 Welford 开关和 Ascend 950 两项检查。
+本次 A5 测试满足这两个条件。
 
-| 输入 | 基线 | 视图重排实验 fr2_run | 包含整除候选的 focus1 |
-| --- | ---: | ---: | ---: |
-| 16×128×24×24 | 11.575 / 6.848 | 9.497 / 6.767 | 5.896 / 6.733 |
-| 8×256×16×16 | 7.545 / 6.135 | 4.506 / 5.780 | 4.837 / 5.881 |
+| 输入 | 基线 | 视图重排 `fr2_run` | 前六项 `focus1` | 七项合入后全量 |
+| --- | ---: | ---: | ---: | ---: |
+| 16×128×24×24 | 11.575 / 6.848 | 9.497 / 6.767 | 5.896 / 6.733 | 6.136 / 7.027 |
+| 8×256×16×16 | 7.545 / 6.135 | 4.506 / 5.780 | 4.837 / 5.881 | 4.804 / 6.441 |
 
 基线第一例的归约和逐点核各为 6.723、4.852 µs，第二例为 4.025、3.520 µs。
 视图重排后两例都只剩 `triton_red_fused_native_group_norm_0`，每 10 次 forward 调用 10 次。
 第一例此时仍慢于 eager，后续[整除分块][tiles]提供了完整覆盖 `(16, 576)` 的配置。
-第二例在视图重排阶段已经通过。
+第二例在视图重排阶段已经通过。七项合入后，两个用例依然各用一个核，
+同轮 eager / Inductor 分别为 114.52% 和 134.09%。
 
 ## 如何验证
 
@@ -84,6 +93,6 @@ op3.group.iteration = ((16, 8, 16, 576), 1)
 [body]: https://github.com/pytorch/pytorch/blob/cf30153c4c13/torch/_inductor/loop_body.py#L303
 [vertical]: https://github.com/pytorch/pytorch/blob/cf30153c4c13/torch/_inductor/scheduler.py#L7678
 [case]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L513
-[fold]: welford-a5-fold.html
-[tiles]: welford-a5-divisors.html
-[study]: welford-a5-95.html
+[fold]: welford-a5-fold.md
+[tiles]: welford-a5-divisors.md
+[study]: welford-a5-95.md

@@ -4,12 +4,17 @@ title: 在 A5 Welford 的候选集合中补充整除分块
 
 # 在 A5 Welford 的候选集合中补充整除分块
 
-[提交 3bbcef6d03][commit] 针对较宽的静态归约补充一组候选。
+[A5 Welford 七项优化][study] · 第 5 项 · [提交 3bbcef6d03][commit]
+
+**作用是让自动调优器可以选择覆盖整行或等分一行的较大分块。**
 原来的代码能识别整块，但调优器必须先产生对应的配置，生成代码才有机会走整块分支。
 
 以 InstanceNorm 为例，`[8, 64, 80, 80]` 的最后两维合并为 6400。
 基线每次在片上处理 16 行、每行 256 列，6400 可以被 256 整除，但每行仍分为 25 段。
 新候选允许一次处理 2 行、每行 6400 列。两者都整除，循环次数和每次保留的中间状态有很大差别。
+
+前六项合入后，InstanceNorm 每次 forward 的 Inductor 耗时从 20.708 降至 6.844 µs，
+下降约 66.9%。这组对照还包括计时策略的变化，分块本身的直接证据是每行从 25 段减到 1 段。
 
 ## 为什么放在原筛选之后
 
@@ -77,6 +82,10 @@ title: 在 A5 Welford 的候选集合中补充整除分块
 引入整除候选的 `div_perf` 定向实验中该例为 4.922 / 6.819，
 InstanceNorm 为 6.137 / 15.876，8 个定向用例都通过原脚本断言。
 
+七项合入后的全量验收中，InstanceNorm 仍选择 2×6400，与 `focus1` 的 `.ttadapter` 相同。
+Inductor 为 7.093 µs，eager 为 16.612 µs，比值为 234.19%。
+eager 每次 forward 含一次 `BatchNormV3` 和四次 `Fill`，五次设备调用的时间都计入比较。
+
 ## 回归检查与风险
 
 运行[分块单测][test]，验证首个候选不变、逐轴整除、行块及分核元数据一致，
@@ -91,7 +100,7 @@ InstanceNorm 为 6.137 / 15.876，8 个定向用例都通过原脚本断言。
 [entry]: https://gitcode.com/luqichao/pytorch_new/blob/3bbcef6d03/torch_npu/_inductor/runtime/triton_heuristics.py#L4154
 [add]: https://gitcode.com/luqichao/pytorch_new/blob/3bbcef6d03/torch_npu/_inductor/runtime/triton_heuristics.py#L4229
 [test]: https://gitcode.com/luqichao/pytorch_new/blob/3bbcef6d03/test/_inductor/test_welford_autotune.py#L51
-[timing]: welford-a5-timing.html
-[view]: welford-a5-view.html
-[preload]: welford-a5-preload.html
-[study]: welford-a5-95.html
+[timing]: welford-a5-timing.md
+[view]: welford-a5-view.md
+[preload]: welford-a5-preload.md
+[study]: welford-a5-95.md

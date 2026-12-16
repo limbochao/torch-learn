@@ -14,7 +14,7 @@
 ## 常用入口
 
 - 文档首页：`docs/index.md`
-- 学习笔记：`docs/notes/`
+- [学习笔记](docs/notes/) · [A5 Welford 七项优化、实测效果与 85 例验收](docs/notes/compiler/codegen/welford-a5-95.md)
 - 需求设计：`docs/requirements-design/`
 - 问题定位日志：`docs/issue-logs/`
 - 脚本索引：`scripts/README.md`

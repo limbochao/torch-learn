@@ -4,9 +4,14 @@ title: A5 Welford 非对齐列向量的整行预加载
 
 # A5 Welford 非对齐列向量的整行预加载
 
-[提交 efcbbd9a9b][commit] 针对静态二维 Welford，把只依赖列号的图输入放到行循环外，
-让同一个程序处理的多行共享一次加载。这里的“非对齐”指列数不是 8 的倍数，
+[A5 Welford 七项优化][study] · 第 6 项 · [提交 efcbbd9a9b][commit]
+
+**作用是让同一个程序处理的多行共享一次参数加载。** 对静态二维 Welford，
+把只依赖列号的图输入放到行循环外。这里的“非对齐”指列数不能被 8 整除，
 与输入指针的起始地址是否对齐是两个独立条件。
+
+在 374×5036 上，Inductor 每次 forward 的定向耗时从 11.654 降至 6.768 µs，下降约 41.9%。
+同形状在全量验收中却用了 111.682 µs。两次测试的差异需要结合编译结果和设备波动来看。
 
 ## 先看 374 × 5036
 
@@ -76,17 +81,20 @@ title: A5 Welford 非对齐列向量的整行预加载
 ## 定向验证
 
 下面两批使用相同的四个输入形状，各列为完整 forward 的 Inductor / 同轮 eager，单位为 µs。
-两批均采满 10 次。最后一列用独立的 `focus1` 编译产物和 profiler 检查程序数。
+两批均采满 10 次。程序数由独立的 `focus1` 编译产物和 profiler 核对。
+最后一列是七项合入后全量验收的同轮 eager / Inductor，用来检查定向收益能否复现。
 
-| M × N | head_perf | preload_perf | 预加载后比值 | focus1 的 Block Num |
-| --- | ---: | ---: | ---: | ---: |
-| 374 × 5036 | 11.654 / 7.559 | 6.768 / 7.691 | 113.65% | 54 |
-| 384 × 5036 | 11.614 / 7.558 | 6.562 / 7.758 | 118.23% | 55 |
-| 361 × 4924 | 10.005 / 7.227 | 6.544 / 7.356 | 112.41% | 52 |
-| 199 × 4226 | 6.092 / 5.750 | 4.633 / 5.631 | 121.55% | 50 |
+| M × N | head_perf | preload_perf | 定向比值 | 程序数 | 全量比值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 374 × 5036 | 11.654 / 7.559 | 6.768 / 7.691 | 113.65% | 54 | **6.69%** |
+| 384 × 5036 | 11.614 / 7.558 | 6.562 / 7.758 | 118.23% | 55 | 109.70% |
+| 361 × 4924 | 10.005 / 7.227 | 6.544 / 7.356 | 112.41% | 52 | **90.49%** |
+| 199 × 4226 | 6.092 / 5.750 | 4.633 / 5.631 | 121.55% | 50 | 101.82% |
 
 四份 `focus1` 的 IR 都有循环前两次拷贝和 `1 × N` 归约。
-其中 384 行这一轮 eager 漏采一次，原始比值和完整复测见[总结][study]。
+其中 384 行在 `focus1` 的 eager 少一条记录，原始比值和完整复测见[总结][study]。
+374 行在 `focus1` 和全量验收中使用相同的 `.ttadapter` 和 54 个程序，
+耗时分别为 7.265 和 111.682 µs。全量时预加载仍生效，现有数据无法解释全部波动。
 单独的精度检查中，四例相对 eager 的最大绝对误差均不超过 0.00390625。
 
 运行 [`TestWelfordRowLoadHoisting`][test] 检查合法索引与拒绝路径，
@@ -99,6 +107,6 @@ title: A5 Welford 非对齐列向量的整行预加载
 [emit]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/torch_npu/_inductor/codegen/triton.py#L2706
 [block]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/torch_npu/_inductor/runtime/triton_heuristics.py#L4250
 [test]: https://gitcode.com/luqichao/pytorch_new/blob/efcbbd9a9b/test/_inductor/test_looped_welford_codegen.py#L84
-[issue]: ../../../issue-logs/codegen/welford-a5-bishengir-flatten.html
-[study]: welford-a5-95.html
-[aligned]: welford-a5-aligned.html
+[issue]: ../../../issue-logs/codegen/welford-a5-bishengir-flatten.md
+[study]: welford-a5-95.md
+[aligned]: welford-a5-aligned.md

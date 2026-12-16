@@ -4,6 +4,9 @@ NPU 和 CUDA 性能脚本各有 85 个 forward 用例，包括 10 个固定 FP32
 8192 的集成用例，以及 10 个保留原始规约宽度的 LayerNorm 用例。
 固定场景覆盖 LayerNorm、BatchNorm、GroupNorm、InstanceNorm 各两项，以及全归约和尾块各一项。
 
+[A5 Welford 七项优化与 85 例验收](../../../docs/notes/compiler/codegen/welford-a5-95.md)
+逐项链接到代码提交、分项文档和实测对照。每种模式统计 10 次完整 forward 的平均设备耗时。
+
 [RTX 4090 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-cuda-performance.md)
 记录 12 项性能、精度、实际 kernel 与计时核验结果。
 [A5 实测分析](../../../docs/issue-logs/codegen/welford-large-reduction-npu-performance.md)

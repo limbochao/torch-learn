@@ -4,10 +4,15 @@ title: A5 Welford 对齐列宽的整行预加载与半行候选对照
 
 # A5 Welford 对齐列宽的整行预加载与半行候选对照
 
-[提交 d5c75238ea][commit] 将[参数跨行复用][preload]扩展到能被 8 整除的列宽。
+[A5 Welford 七项优化][study] · 第 7 项 · [提交 d5c75238ea][commit]
+
+**作用是将[参数跨行复用][preload]扩展到能被 8 整除的列宽。**
 [1216 行的测试函数][case] 对 FP16 输入做 `native_layer_norm([8192])`。
 虽然用例名保留了原模型中的 256，实际归约长度是 8192。
 每一行都使用同一对权重、偏置，列数对齐后仍然存在跨行复用机会。
+
+对比相邻两个提交，1216 行用例选中整行后，Inductor 每次 forward 从 21.814 降至 17.583 µs，
+下降约 19.4%。5184 行则仍选半行，未使用新增的预加载。
 
 ## 改动范围
 
@@ -44,18 +49,19 @@ title: A5 Welford 对齐列宽的整行预加载与半行候选对照
 ## 定向结果
 
 各列给出完整 forward 的 Inductor / 同轮 eager 耗时，单位为 µs。
-最后一列是 `focus2` 产物中的片上形状。
+表中列出 `focus2` 的片上形状和同轮比值，并与独立全量验收的 eager / Inductor 对照。
 
-| 输入行数 | focus1，efcbbd9a9b | focus2，d5c75238ea | 片上形状 |
-| ---: | ---: | ---: | --- |
-| 1216 | 21.814 / 24.022 | 17.583 / 24.403 | 1 × 8192 |
-| 4854 | 82.167 / 80.306 | 75.778 / 79.721 | 1 × 8192 |
-| 5184 | 97.113 / 92.559 | 101.304 / 97.310 | 2 × 4096 |
-| 5856，双 LayerNorm | 281.320 / 282.598 | 279.673 / 282.279 | 2 × 4096 |
+| 输入行数 | focus1，efcbbd9a9b | focus2，d5c75238ea | 片上形状 | 定向比值 | 全量比值 |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 1216 | 21.814 / 24.022 | 17.583 / 24.403 | 1 × 8192 | 138.79% | 143.35% |
+| 4854 | 82.167 / 80.306 | 75.778 / 79.721 | 1 × 8192 | 105.20% | 103.69% |
+| 5184 | 97.113 / 92.559 | 101.304 / 97.310 | 2 × 4096 | 96.06% | **29.15%** |
+| 5856，双 LayerNorm | 281.320 / 282.598 | 279.673 / 282.279 | 2 × 4096 | 100.93% | 100.91% |
 
-前两例由 `2 × 4096` 变为整行，Inductor 耗时分别下降约 19.4% 和 7.8%。
+前两例由 `2 × 4096` 变为整行，4854 行的 Inductor 耗时下降约 7.8%。
+1216 行在全量和 `focus2` 的编译结果一致，全量 Inductor 为 17.170 µs，同轮 eager 为 24.613 µs。
 5184 行和 5856 行仍选半行，不能把它们的波动归因于循环外加载。
-5856 行每个 forward 包含两次调用，profiler 中同名算子的 `Count` 为 20。
+5856 行一次 forward 包含两次 LayerNorm，两次调用都计入同一次 forward。
 
 ## 为什么不强制所有形状使用整行
 
@@ -85,11 +91,11 @@ title: A5 Welford 对齐列宽的整行预加载与半行候选对照
 当前设备收益证据集中在 FP16 的 8192 列，其他列宽仍需按实际工作负载复核。
 
 [commit]: https://gitcode.com/luqichao/pytorch_new/commit/d5c75238eaff07316d441b18dbeeef154bc40115
-[preload]: welford-a5-preload.html
+[preload]: welford-a5-preload.md
 [case]: https://github.com/limbochao/torch-learn/blob/2795a0c5/scripts/tests/welford/test_welford_norm_perf_npu.py#L1286
 [guard]: https://gitcode.com/luqichao/pytorch_new/blob/d5c75238ea/torch_npu/_inductor/codegen/triton.py#L5373
 [tiles]: https://gitcode.com/luqichao/pytorch_new/blob/d5c75238ea/torch_npu/_inductor/runtime/triton_heuristics.py#L4252
 [prof]: https://gitcode.com/luqichao/pytorch_new/blob/d5c75238ea/torch_npu/_inductor/runtime/triton_heuristics.py#L1503
 [test]: https://gitcode.com/luqichao/pytorch_new/blob/d5c75238ea/test/_inductor/test_welford_autotune.py#L93
 [loadtest]: https://gitcode.com/luqichao/pytorch_new/blob/d5c75238ea/test/_inductor/test_looped_welford_codegen.py#L84
-[study]: welford-a5-95.html
+[study]: welford-a5-95.md
