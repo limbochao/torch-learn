@@ -56,6 +56,10 @@ PyTorch 2.13.0+cpu、torch_npu 2.13.0.dev20261129、Triton 3.6.0，CANN 路径�
 
 在 A5 容器的任务目录 `/home/l30023782/PTA_210/w95_1216_qc` 下，
 `replay/` 保留三份输入、日志和目标文件，`replay.log` 保存退出状态。
+独立复现包 `bishengir-repro.tar.gz` 只含输入、校验清单、说明和脚本。
+在新的工作目录解压后运行 `bash bishengir-repro/reproduce.sh`，脚本先核对输入 SHA-256，
+再将 12 次的退出状态和是否生成非空目标文件写入 `results-*/results.tsv`。
+已在上面的容器环境复验，结果与表中一致。
 输入分别来自 `focus1` 的两个非对齐用例和 `focus2` 的 4854 行对照。
 也可按[验收说明][study]开启 `WELFORD_COLLECT_TTADAPTER=1` 后，
 选取 `debug_trace` 中已确认含循环外两次拷贝和 `1×N` 归约的文件。
