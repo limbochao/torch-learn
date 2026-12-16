@@ -15,6 +15,13 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
+<article class="tl-feature tl-card-accent-blue" markdown="1">
+
+### [RFC #6045 Index codegen 的 8 条 NPU 用例失败复盘](codegen/index-codegen-rfc6045-case-failures.html)
+
+通过用例与编译器版本对照，定位 block pointer 步长、分核边界和归约 dtype 问题，记录 A5 回归结果。
+</article>
+
 <article class="tl-feature tl-card-accent-rose" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>
