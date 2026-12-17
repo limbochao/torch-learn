@@ -15,6 +15,13 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+
+### [Index codegen 归约循环中未定义的 R0_BLOCK 和 R1_BLOCK](codegen/index-codegen-reduction-block-advance.html)
+
+用二维 argmax 和 scatter 融合归约解释指针步长与循环坐标如何对应，附 A5 修复前后生成代码和复测命令。
+</article>
+
 <article class="tl-feature tl-card-accent-blue" markdown="1">
 
 ### [RFC #6045 Index codegen 的 8 条 NPU 用例失败复盘](codegen/index-codegen-rfc6045-case-failures.html)
