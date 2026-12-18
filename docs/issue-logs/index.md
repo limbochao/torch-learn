@@ -16,6 +16,18 @@ title: 问题定位日志
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
 <article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">LayerNorm</span>
+  <span class="tl-badge">NPU</span>
+</div>
+
+### [MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析与用例整改](codegen/hstu-layernorm-backward-v210-analysis.html)
+
+定位 MT 整网 86% 劣化的两层根因（转置视图内联 + 外归约 `split_axis=[0]`），评估 split-reduction 收益上限并整改最小化与单块复现用例。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
 
 ### [Index codegen 归约循环中未定义的 R0_BLOCK 和 R1_BLOCK](codegen/index-codegen-reduction-block-advance.html)
 

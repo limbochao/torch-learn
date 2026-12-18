@@ -11,6 +11,7 @@
 
 已归档脚本：
 
+- [hstu_layernorm_backward/](hstu_layernorm_backward/README.md)：MT HSTU LayerNorm backward 在 `torch_npu v2.10.0`（A5）上的最小化复现、整改后单块 HSTU 复现，以及两阶段外归约微基准（评估 split-reduction 收益上限）。
 - 保留原输入布局，对照 eager 和两份 Welford codegen 的 profiler device 耗时。
   [welford_periodic_load_a5/](welford_periodic_load_a5/README.md)
 - [layernorm_mask_bisheng/](layernorm_mask_bisheng/README.md)：LayerNorm eager 与 `torch.compile` 精度对比、固定分块的 mask 重放和 Bisheng UB 错地址校验。
