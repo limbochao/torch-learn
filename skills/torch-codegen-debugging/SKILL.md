@@ -4,7 +4,7 @@ description: >-
   Use this skill for PyTorch/torch_npu/Inductor codegen failures, wrong generated kernels, DSL/Triton lowering bugs,
   scheduler or tiling issues, compile-time crashes, accuracy failures, or performance regressions after torch.compile.
   适用于 torch.compile 后的 codegen、scheduler、tiling、kernel type、generated DSL、精度和性能回退定位，
-  以及用 Triton 解释器确认单 kernel 精度。
+  以及用 Triton 解释器确认单 kernel 精度。所有 Ascend NPU Inductor 性能测试和 benchmark 均使用此技能。
 ---
 
 # Torch Codegen Debugging
@@ -22,6 +22,33 @@ description: >-
 区分 fact 和 hypothesis。没有被 DSL、源码或复现确认的行为，需要标记为 inference。
 
 保护用户修改。worktree dirty 时先看相关 diff，不要回滚无关文件。
+
+## Ascend NPU Inductor 性能测试
+
+单算子、子图和整网的 Inductor 性能测试都必须显式开启 aggressive autotune，并预加载 MSPTI。
+基线、优化版和复测执行相同要求。纯功能验证、精度测试、编译问题复现及 CUDA 测试不适用。
+同一任务包含多类测试时，只给性能测试命令及其子进程注入这两项设置，不修改全局环境或功能、精度测试的默认配置。
+
+加载 CANN 后，在启动 Python 或分布式 launcher 前设置环境，确保各 worker 继承。可用以下 Bash 函数包装原性能命令。
+若 CANN 目录布局不同，按当前环境核实 `libmspti.so` 的实际路径，保留原有 `LD_PRELOAD` 条目。
+
+```bash
+run_ascend_inductor_perf() (
+    mspti_lib="${ASCEND_HOME_PATH:?请先加载 CANN 环境}/tools/mspti/lib64/libmspti.so"
+    if [[ ! -r "$mspti_lib" ]]; then
+        printf '无法读取 MSPTI 库 %s\n' "$mspti_lib" >&2
+        exit 1
+    fi
+    export INDUCTOR_ASCEND_AGGRESSIVE_AUTOTUNE=1
+    export LD_PRELOAD="$mspti_lib${LD_PRELOAD:+:$LD_PRELOAD}"
+    "$@"
+)
+```
+
+例如用 `run_ascend_inductor_perf python -m pytest "$perf_nodeid"` 启动性能用例。
+在实际测试进程核对 `torch_npu._inductor.config.aggresive_autotune`、`KernelMonitor` 可用性及
+`/proc/self/maps` 中的 `libmspti.so`。在外层 profiler 开始前完成预热和选块。
+对触发批量调优的 kernel，检查日志有无 MSPTI 失败、计时回退或跳过。遇到这些情况时，修复后重测再给出正式性能结论。
 
 ## 定位流程
 
@@ -186,7 +213,8 @@ hypothesis 应进入 issue log，而不是固化为通用规则。
 
 #### 用 profiler 计量 device 耗时
 
-性能计时统一使用 profiler 导出的 device 耗时。禁止使用 CUDA/NPU Event 做性能计时。Host wall time 和 CPU operator 耗时可辅助定位下发问题。
+NPU Inductor 先执行上面的性能测试配置。MSPTI 测量 autotune 候选耗时，正式性能统一使用 profiler 导出的 device 耗时。
+禁止用 CUDA/NPU Event 作为正式性能计时，包括候选预跑的 Event 耗时。Host wall time 和 CPU operator 耗时可辅助定位下发问题。
 
 - NPU 用 `torch_npu.profiler`，读取 `kernel_details.csv` 中的 `Duration(us)`。CUDA 用 `torch.profiler` 的 CUDA kernel duration。
 - 对比同一完整 forward 时，按迭代归属汇总本次 forward 的全部 device task，涵盖 eager 中实际运行的拷贝和其他算子。

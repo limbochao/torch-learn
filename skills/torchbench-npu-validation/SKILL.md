@@ -5,6 +5,7 @@ description: >-
   huggingface and timm_models suites, eager controls, training support, accuracy and
   performance, and static or dynamic shapes. Use for model-level testing and missing
   default batch size diagnosis; single-kernel replay and codegen repair are separate workflows.
+  覆盖 Ascend NPU 整网 Inductor 性能测试的 aggressive autotune 和 MSPTI 配置。
 ---
 
 # TorchBench NPU Validation
@@ -28,6 +29,31 @@ sequence length 或图像尺寸，以及目标 backend。用户指定几个模�
 使用 NPU_A5 的 TorchBench 2.13 环境时，读取
 [references/npu-a5.md](references/npu-a5.md)。其中路径为已知配置，执行前仍需核实。
 升级后的环境不能直接复用旧环境的通过结论。
+
+## 仅对 Inductor 性能测试启用 MSPTI
+
+NPU Inductor 的 `--performance`、性能对照和复测都必须显式设置 `INDUCTOR_ASCEND_AGGRESSIVE_AUTOTUNE=1`，
+并通过 `LD_PRELOAD` 预加载当前 CANN 的 `libmspti.so`。纯功能、`--accuracy` 和独立 eager 测试保持原环境，
+无需检查 MSPTI。只为性能测试命令及其子进程设置变量，不写入共用的 `env.sh`。
+
+加载 CANN 后核实库路径，使用下面的 Bash 函数包装原始 Inductor 性能命令，保留已有的预加载库。
+
+```bash
+run_ascend_inductor_perf() (
+    mspti_lib="${ASCEND_HOME_PATH:?请先加载 CANN 环境}/tools/mspti/lib64/libmspti.so"
+    if [[ ! -r "$mspti_lib" ]]; then
+        printf '无法读取 MSPTI 库 %s\n' "$mspti_lib" >&2
+        exit 1
+    fi
+    export INDUCTOR_ASCEND_AGGRESSIVE_AUTOTUNE=1
+    export LD_PRELOAD="$mspti_lib${LD_PRELOAD:+:$LD_PRELOAD}"
+    "$@"
+)
+```
+
+在原 `python ... --backend inductor --performance` 命令前加 `run_ascend_inductor_perf`，确保设置在 Python 启动前生效。
+核对模型进程及子进程继承的开关和实际加载的库，记录库路径。在外层 profiler 采样前完成选块。
+若 MSPTI 加载失败，或触发批量调优后计时回退、被跳过，修复后重测再报告正式性能。
 
 ## 缺少默认 batch size 或不支持 training
 
