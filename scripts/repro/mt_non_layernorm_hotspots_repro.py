@@ -8,11 +8,11 @@ Defaults use a reduced sparse workload. Pass --sparse-rows 15808200
 --sparse-vocab 193359 to match the MT index length and vocabulary. At that
 size, FP32 updates alone require about 1 GiB of device memory.
 
-Run from the repository root on NPU with the archived profiler wrapper:
+To collect NPU profiles from the repository root, run the archived wrapper with this script:
     ./scripts/repro/hstu_layernorm_backward/run_npu_perf.sh \
       scripts/repro/mt_non_layernorm_hotspots_repro.py --case all
 
-Run a small functional check on CPU:
+For a small CPU functional check, use reduced sparse dimensions:
     python mt_non_layernorm_hotspots_repro.py --device cpu --case all \
       --sparse-rows 4096 --sparse-vocab 1024 --warmup 1 --repeat 2
 
@@ -20,6 +20,10 @@ The sparse case preserves unique(sorted=True, return_inverse=True) and
 index_add_ semantics. On A5 both appear as native operators in the MT
 trace, so the Inductor comparison measures the surrounding graph and may
 include graph breaks. CPU measurements report wall time, not device time.
+
+This synthetic sparse workload matches the MT index and vocabulary sizes but
+does not model its 263 jagged segments or per-step unique output length.
+Use the original MT trace analysis when interpreting sparse-path results.
 """
 
 from __future__ import annotations

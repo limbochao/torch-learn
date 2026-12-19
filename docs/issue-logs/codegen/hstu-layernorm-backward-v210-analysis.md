@@ -6,6 +6,7 @@ title: MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析
 
 在 Ascend 950PR（A5，56 核）上基于 `torch 2.10.0`、`torch_npu 2.10.0.post7`、`Triton-Ascend 3.6.0`、`CANN 9.2.0` 对 MT 模型 Inductor 相比 Eager 的性能差距进行正向定位。
 本记录聚焦 `torch_npu v2.10.0` 当前真实代码路径，不依赖未合入特性（`feat/npu-num-splits` 等无关分支不纳入合入范围；split-reduction 仅通过独立 Triton 微基准评估收益上限）。
+LayerNorm 以外的 MT 热点和新增 Cast/稀疏复现数据另见[独立记录](mt-non-layernorm-hotspots.html)。
 
 ## 结论速览
 

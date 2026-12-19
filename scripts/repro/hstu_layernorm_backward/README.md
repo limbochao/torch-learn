@@ -7,6 +7,8 @@ MT 中 LayerNorm 以外的 Cast 与稀疏索引热点另有独立脚本，支持
 对比和原生稀疏算子端到端 profiling：
 [`../mt_non_layernorm_hotspots_repro.py`](../mt_non_layernorm_hotspots_repro.py)。
 
+原始 MT trace 的耗时拆解和 A5 全尺寸复现结果见 [MT 非 LayerNorm 热点分析](../../../docs/issue-logs/codegen/mt-non-layernorm-hotspots.md)。
+
 ## 文件说明
 
 - `hstu_layernorm_backward_repro.py`：最小化 HSTU LayerNorm backward 复现脚本。

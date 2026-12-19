@@ -28,6 +28,18 @@ title: 问题定位日志
 </article>
 
 <article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">Codegen</span>
+  <span class="tl-badge">Performance</span>
+  <span class="tl-badge">MT</span>
+</div>
+
+### [MT 中 LayerNorm 以外的热点分析与复现](codegen/mt-non-layernorm-hotspots.html)
+
+汇总 BF16→FP32 Cast、Jagged Unique/IndexAdd 和转置 clone + sum 热点，附新增用例及 NPU_A5 复现数据。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
 
 ### [Index codegen 归约循环中未定义的 R0_BLOCK 和 R1_BLOCK](codegen/index-codegen-reduction-block-advance.html)
 
