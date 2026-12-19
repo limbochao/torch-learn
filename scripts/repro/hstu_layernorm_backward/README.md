@@ -3,6 +3,9 @@
 本目录归档 MT 模型 HSTU LayerNorm backward 在 `torch_npu v2.10.0`（Ascend 950PR / A5）上的最小化复现、整改后的单块 HSTU 复现，以及两阶段外归约微基准。
 
 详细定位与代码路径分析见：`docs/issue-logs/codegen/hstu-layernorm-backward-v210-analysis.md`。
+MT 中 LayerNorm 以外的 Cast 与稀疏索引热点另有独立脚本，支持 Cast 的 Eager/Inductor
+对比和原生稀疏算子端到端 profiling：
+[`../mt_non_layernorm_hotspots_repro.py`](../mt_non_layernorm_hotspots_repro.py)。
 
 ## 文件说明
 
