@@ -24,7 +24,7 @@ title: 问题定位日志
 
 ### [MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析与用例整改](codegen/hstu-layernorm-backward-v210-analysis.html)
 
-定位 MT 整网 86% 劣化的两层根因（转置视图内联 + 外归约 `split_axis=[0]`），评估 split-reduction 收益上限并整改最小化与单块复现用例。
+对照 self 和 cross 的反向图，分析拆分边界、索引化简与分块如何影响外归约，并用同卡实测评估共享梯度物化和 KernelType。
 </article>
 
 <article class="tl-feature tl-card-accent-rose" markdown="1">
@@ -36,7 +36,7 @@ title: 问题定位日志
 
 ### [MT 中 LayerNorm 以外的热点分析与复现](codegen/mt-non-layernorm-hotspots.html)
 
-汇总 BF16→FP32 Cast、Jagged Unique/IndexAdd 和转置 clone + sum 热点，附新增用例及 NPU_A5 复现数据。
+汇总 MT 的三类外归约场景和四类编译器问题，给出投影偏置求和的 A5 实测与收益估算，并核对 Cast 和稀疏路径的跨流重叠。
 </article>
 
 <article class="tl-feature tl-card-accent-rose" markdown="1">
