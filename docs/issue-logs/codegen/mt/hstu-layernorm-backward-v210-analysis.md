@@ -4,6 +4,8 @@ title: MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析
 
 # MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析与用例整改
 
+[返回 MT 单步性能总结](index.html)
+
 ## 当前结论
 
 **建议优先修复外归约 split 的线性化和索引化简，保留转置内联与默认 KernelType。**

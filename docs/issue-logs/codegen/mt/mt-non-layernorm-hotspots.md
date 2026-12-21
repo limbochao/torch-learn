@@ -4,6 +4,8 @@ title: MT 中 LayerNorm 以外的热点分析与复现
 
 # MT 中 LayerNorm 以外的热点分析与复现
 
+[返回 MT 单步性能总结](index.html)
+
 本页先汇总 MT 的外归约问题，再逐项核对投影、Cast 和稀疏算子。
 LayerNorm 的生成代码和同卡对照见 [HSTU LayerNorm 反向分析](hstu-layernorm-backward-v210-analysis.html)。
 
@@ -65,7 +67,10 @@ Jagged 的 Length 和 DelinearizeUniqueIndex 在 Inductor 中几乎全程与 Lay
 这两组差值单独跟踪，未计入外归约的理论收益。
 
 HSTU projection/SiLU 的共享重计算与融合边界另见
-[单块 HSTU 用例](../../../scripts/repro/hstu_layernorm_backward/hstu_block_inductor_repro.py)。
+[单块 HSTU 用例][hstu-block]。
+
+[hstu-block]:
+  https://github.com/limbochao/torch-learn/blob/main/scripts/repro/hstu_layernorm_backward/hstu_block_inductor_repro.py
 
 ## 原始 MT Trace 证据
 
@@ -178,7 +183,8 @@ self 多 1.7391，cross 多 1.7456 ms/step。这一项解释输出投影差值�
 
 ### 为什么需要补两个矩阵乘
 
-[最小复现](../../../scripts/repro/permute_clone_sum_backward_repro.py) 从 `flat + bias` 开始。
+[最小复现](https://github.com/limbochao/torch-learn/blob/main/scripts/repro/permute_clone_sum_backward_repro.py)
+从 `flat + bias` 开始。
 固定 seed 0 后，它的两个梯度与原始反向片段逐元素一致。但当前包在该图里把转置和归约分成两个核，
 归约已经读取连续的 `[76800,128]`，不再有原始融合核的第二个输出。用它直接判断 MT 的融合收益会漏掉消费关系。
 
@@ -355,8 +361,9 @@ r = 384*b + 192*h + q
 
 ## 新增复现用例
 
-[独立复现脚本](../../../scripts/repro/mt_non_layernorm_hotspots_repro.py)，
-入口见 [repro README](../../../scripts/repro/README.md)。脚本提供两个复现路径。
+[独立复现脚本](https://github.com/limbochao/torch-learn/blob/main/scripts/repro/mt_non_layernorm_hotspots_repro.py)，
+入口见 [repro README](https://github.com/limbochao/torch-learn/blob/main/scripts/repro/README.md)。
+脚本提供两个复现路径。
 
 - cast：对 17 个独立的 [279936] BF16 张量做 BF16→FP32，比较 Eager 和 Inductor，并逐项校验输出。
 - sparse：合成 ID 输入执行 unique(sorted=True, return_inverse=True)，再按 inverse ID

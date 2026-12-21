@@ -15,28 +15,19 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
-<article class="tl-feature tl-card-accent-rose" markdown="1">
+<article class="tl-feature tl-card-accent-blue" markdown="1">
 <div class="tl-meta">
-  <span class="tl-badge">Codegen</span>
-  <span class="tl-badge">LayerNorm</span>
+  <span class="tl-badge">MT</span>
+  <span class="tl-badge">Performance</span>
   <span class="tl-badge">NPU</span>
 </div>
 
-### [MT HSTU LayerNorm Backward 在 torch_npu v2.10.0 上的性能差距分析与用例整改](codegen/hstu-layernorm-backward-v210-analysis.html)
+### [MT 训练单步性能现状与 88 ms 优化目标](codegen/mt/index.html)
 
-对照 self 和 cross 的反向图，分析拆分边界、索引化简与分块如何影响外归约，并用同卡实测评估共享梯度物化和 KernelType。
-</article>
+对照 Eager 和 Inductor 的整网单步耗时，汇总三类外归约的优化方向、预计收益及距 88 ms 目标的剩余差距。
 
-<article class="tl-feature tl-card-accent-rose" markdown="1">
-<div class="tl-meta">
-  <span class="tl-badge">Codegen</span>
-  <span class="tl-badge">Performance</span>
-  <span class="tl-badge">MT</span>
-</div>
-
-### [MT 中 LayerNorm 以外的热点分析与复现](codegen/mt-non-layernorm-hotspots.html)
-
-汇总 MT 的三类外归约场景和四类编译器问题，给出投影偏置求和的 A5 实测与收益估算，并核对 Cast 和稀疏路径的跨流重叠。
+[HSTU LayerNorm 反向](codegen/mt/hstu-layernorm-backward-v210-analysis.html) ·
+[投影、Cast 与稀疏算子](codegen/mt/mt-non-layernorm-hotspots.html)
 </article>
 
 <article class="tl-feature tl-card-accent-rose" markdown="1">

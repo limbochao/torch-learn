@@ -29,8 +29,9 @@
 - `mt_non_layernorm_hotspots_repro.py`：复现 MT 中 `279936` 元素 BF16→FP32 Cast
   和稀疏 ID Unique/IndexAdd，对 cast 比较 Eager 与 Inductor，对原生稀疏算子记录端到端设备耗时。
   稀疏默认 shape 缩小，可传 `--sparse-rows 15808200 --sparse-vocab 193359` 贴近 MT。
-  分析和测量边界见[MT 非 LayerNorm 热点记录](../../docs/issue-logs/codegen/mt-non-layernorm-hotspots.md)。转置 clone + sum 与 HSTU projection/SiLU 融合分别由上面的独立子图
-  用例和 `hstu_layernorm_backward/` 单块 HSTU 用例覆盖。
+  分析和测量边界见 [MT 非 LayerNorm 热点记录](../../docs/issue-logs/codegen/mt/mt-non-layernorm-hotspots.md)。
+  转置 clone + sum 与 HSTU projection/SiLU 融合分别由上面的独立子图用例和
+  `hstu_layernorm_backward/` 单块 HSTU 用例覆盖。
 - `emb_opt_bs400/`：embedding 模型 `bs=400` 的 NPU 动态 shape/group 与静态编译复现，详细用法见子目录 README。
 - `simt_template_fused_reduction_precision_repro.py`：融合 add、ReLU、exp、cos 和 sum 的 SIMT template reduction 精度问题复现。
 - `rms_norm_simd_multi_reduction_repro.py`：RMSNorm weight grad 的 SIMD 多 reduction 轴 codegen 复现脚本，默认使用原始大 shape。
