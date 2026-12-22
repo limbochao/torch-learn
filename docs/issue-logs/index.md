@@ -166,6 +166,18 @@ title: 问题定位日志
 
 <article class="tl-feature tl-card-accent-blue" markdown="1">
 <div class="tl-meta">
+  <span class="tl-badge">Dynamic Shape</span>
+  <span class="tl-badge">Case Review</span>
+  <span class="tl-badge">NPU / GPU</span>
+</div>
+
+### [动态 shape 符号用例（重构版）37 条失败审查与优先级](dynamic-shape/dynamic-shape-symbolic-cases-review/index.html)
+
+先审用例合理性（逻辑自洽 + 上游 PyTorch GPU 对照），再按影响用例数倒排修复优先级，并记录 A5 `pta_213` 37/37 复现结果与[原始失败分析](dynamic-shape/dynamic-shape-symbolic-cases-review/original-failure-analysis.html)。
+</article>
+
+<article class="tl-feature tl-card-accent-blue" markdown="1">
+<div class="tl-meta">
   <span class="tl-badge">Codegen</span>
   <span class="tl-badge">Dynamic Shape</span>
   <span class="tl-badge">DLRM</span>

@@ -11,6 +11,7 @@
 
 已归档脚本：
 
+- [dynamic_shape_symbolic_cases_review/](dynamic_shape_symbolic_cases_review/README.md)：动态 shape 符号重构版 11 类（37 条）失败用例的 pytest 复现集与旧版 `test_ds_*` 测试源码归档。
 - [hstu_layernorm_backward/](hstu_layernorm_backward/README.md)：MT HSTU LayerNorm backward 在 `torch_npu v2.10.0`（A5）上的最小化复现、整改后单块 HSTU 复现，以及两阶段外归约微基准（评估 split-reduction 收益上限）。
 - 保留原输入布局，对照 eager 和两份 Welford codegen 的 profiler device 耗时。
   [welford_periodic_load_a5/](welford_periodic_load_a5/README.md)

@@ -1,0 +1,163 @@
+---
+title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU 对照与修复优先级
+---
+
+# 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU 对照与分级结论
+
+本文归档 NPU Inductor 动态 shape 符号重构版（`test_r1`～`test_r7`）中 11 类共 37 条失败用例的实测复现、**用例合理性审查（逻辑自洽 + 上游 PyTorch GPU 对照 + 真实链路可达性）**、类别分级，以及**全部 37 条用例的逐条分析总表**。
+
+## 1. 核心结论
+
+1. **最新 NPU `master` 100% 复现**：在 `<target-device>`（A5、`pta_213` conda 环境、`torch 2.13.0+cpu`、`torch_npu 2.13.0+gitc716a65`、`triton 3.6.0`）上按 11 类 37 条步骤实测，**37/37 全部命中失败**，报错类型、返回值与源码位置与原始失败分析完全一致。
+2. **用三把尺子重审后，真实高价值问题仅 2 类（8 条）**：
+   - **P0（真实编译/运行链路必现，共 8 条）**：类别 1 中的 7 条（`_low_axis_ids` 误判投影/极值/幂项为 low 轴）+ 类别 2 的 1 条（C++ wrapper 静默丢弃 `representative_numel`/`max_grid`，造成 Python 与 C++ 分歧）。
+   - **P1（小改动高收益的边界/内部不变量加固，共 3 条）**：类别 3（`rewrite_address`/`_bind_address` 异常转换，2 条，用例需改测调用边界）+ 类别 4（`bind_indirect_axes` 补 `strict=True`，1 条）。
+   - **P2（真实链路不会触发的过度防御/绕过门禁负向用例，共 22 条）**：类别 5（1）、类别 6（8）、类别 7（6）、类别 8（2）、类别 9（1）、类别 10（4）。不应按真实功能 bug 计数或阻塞合入，可低优顺手补防御或改写测试层级。
+   - **Invalid（用例前提或断言本身不合理，共 4 条）**：类别 11（2 条）与类别 1 的 `sum_with_modular` / `sum_with_floordiv`（2 条）。**必须先改/删用例，绝不能按字面改源码**。
+
+---
+
+## 2. 评判标准与重点争议剖析
+
+判断每条失败用例是否合理，综合三把尺子：
+1. **逻辑自洽性**：期望结果是否与数学定义、函数 docstring/注释及同套基线用例一致。
+2. **上游 PyTorch（GPU Inductor）对照**：同样语义在上游 `torch._inductor`（`simd.py`、`sizevars.py`、`symbol.py`）及 RTX 4090 GPU 上如何界定契约。
+3. **真实链路可达性与信任边界**：真实 `torch.compile` 链路能否产生该输入；是否绕过了上游入口校验、用 `object.__new__` / `evaluate=False` 或篡改中间产物直调私有函数。
+
+### 2.1 为什么“用例前提/断言不合理”的 4 条不能按字面改源码
+
+#### （1）类别 11（2 条）：`idx * 2 + x` 与 `idx + 2 * x + 4 * y`
+
+- **用例做法**：构造普通符号 `idx = sympy.Symbol("idx", integer=True, nonnegative=True)`，**显式传 `indirect_axes={}`**，调 `analyze_access_strides(idx * 2 + x, (x,), {}, analyzer)`，要求 `kinds[x] == UNKNOWN` 且 `indirect_axes is not None`；第二条传 `idx + 2 * x + 4 * y` 要求 `affine == False`。
+- **为什么不合理**：
+  1. **与真实动态 shape 符号 100% 不可区分**：对比真实动态切片地址 `s0 * 2 + x`、`s0 + 2 * x + 4 * y`（`s0` 是动态维度/偏移符号，`indirect_axes={}`）。在 sympy 层，`idx` 与 `s0` 都是普通正整数 `Symbol`，除变量名字符串外没有任何类型或属性差异，底层纯函数不可能靠猜变量名识别谁是间接索引。
+  2. **按用例字面改代码会反伤所有动态 shape**：真实动态 shape 索引里 `2 * s0 + x` 中 `2 * s0` 只是循环外常量偏移，`x` 仍是单位步长（`CONTIGUOUS`）、地址仍是仿射的（`affine=True`）。如果把所有不在 `variables` 里的未登记自由符号都判 `UNKNOWN` 和 `affine=False`，动态 shape 仿射分析会大面积退化。
+  3. **上游 GPU 同样不认可该预期**：上游 `SIMDKernel.is_indirect_indexing`（`simd.py:1055-1057`）只认 `SymT.TMP`（`tmp*`）；`is_broadcasted`（`simd.py:1068-1070`）明确把非 `range_tree_nodes` 的普通自由符号当成非迭代符号（如 stride）跳过。
+- **正确改法**：不要抹空 `indirect_axes` 逼底层函数“猜”，改为测上游登记链路（`_collect_access_strides` / `extract_access_facts` 是否漏登记 `node._body.indirect_vars`）；若坚持在 `analyze_access_strides` 兜底，也只针对显式 `SymT.TMP`/`SymT.INDIRECT` 符号。
+
+#### （2）类别 1 中的 2 条：`sum_with_modular`（`x + ModularIndexing(x, 1, 4)`）与 `sum_with_floordiv`（`x + x // 2`）
+
+- **用例做法**：单轴调用 `_low_axis_ids([x + FloorDiv(x, 2)], [("s:0", x)])`，断言返回 `()`。
+- **为什么与同一测试集自相矛盾**：
+  1. `_low_axis_ids`（`split_tiling.py:81-101`）文档化规则为：`selected = low - high or low`（当所有 `low` 轴都被标 `high` 导致 `low - high` 为空时，回退返回全部 `low` 轴）。同文件已 PASS 的基线用例 `test_low_minus_high_rule`（`[x, 2*x]`）已经锁死了这一回退语义。
+  2. 即使**完全修好了类别 1 的 bug**，把 `x + x // 2` 代入走一遍：
+     - 项 1 `x`（纯轴、系数 1）→ `low = {'s:0'}`；
+     - 项 2 `x // 2`（投影项，修复后归 `high`）→ `high = {'s:0'}`；
+     - `low - high` = `set()` → 触发 **`or low`** 回退 → **必然返回 `('s:0',)`，绝不可能是 `()`**。
+  3. 没有任何实现能同时让 `test_low_minus_high_rule`（`[x, 2*x] -> ('s:0',)`）和单轴 `x + x // 2 -> ()` 同时通过。
+- **正确改法**：改为双轴用例 `_low_axis_ids([x + FloorDiv(x, 2), y], [("s:0", x), ("s:1", y)])`，修复前返回 `('s:0', 's:1')`，修复后 `low={'s:0','s:1'}, high={'s:0'}`，返回 `('s:1',)`，准确验证“投影项把 `x` 标成 high 并让位于纯单位步长轴 `y`”。
+
+### 2.2 “绕过前面入口校验 / 篡改中间产物直调内部函数”的合理性评判
+
+本次 37 条失败里，有 **25 条以上**属于上游入口已有校验（或真实链路根本不可能产出该输入），但用例用 `object.__new__`、`evaluate=False` 或手工拼装畸形中间 dict/Plan，绕过入口直调下划线私有方法或内部静态入口：
+
+- **明确绕过上游入口校验的实例**：
+  - 类别 3（零除数）：`FloorDiv(x, 0)` 构造期自己就抛 `ZeroDivisionError`，用例用 `evaluate=False` 强行绕过；且 `NPUAxisAnalyzer.build_best_plan`（`axis_analysis.py:1486`）已有 `except _CannotAnalyze`。
+  - 类别 8（超 `root_limits`）：`NPUAxisAnalyzer.build_best_plan`（`axis_analysis.py:1477-1482`）已有 `(6, 2)` 门禁，全仓库仅 `scheduling.py:402` 调用 `build_roots`，用例绕过门禁硬拼 7 轴 `CoordinatePlan`。
+  - 类别 9（负 extent）：PyTorch 构图/FakeTensor 阶段已拦截负 shape，用例手工构造 `spatial=(-4,)`。
+  - 类别 5 / 7 / 10（grouped plan 11 条）：`grouped_candidate_plan` 由 `symbolic_grouping.py` 与 `triton_heuristics.py` 内部生成（`group_id_count` 恒正、`grid_target`/`block_sub` 恒正、`buckets` 严格递增非负）；用例用 `object.__new__` 跳过构造、篡改中间 dict（如 `group_id_count=None`——连 Python 侧 `triton_heuristics.py:2523` 的 `range(group_id_count)` 都过不去）直调私有方法 `_generate_grouped_*`。
+  - 类别 6（8 条）：全仓库仅 `split_tiling.py:949` 调 `cls.build_execution(roots, selection)`，根本不传 `vector_blocks`/`program_blocks`，用例手工传入 `"oops"` / `2.5` / `-4` / `0`。
+  - 类别 4（1 条）：仅 `split_tiling.py:114` 一处调用，`mapping` 与 `variables` 来自同一 `CoordinatePlan` 长度恒等。
+- **工程评判结论**：
+  - 校验应放在**信任边界**，内部私有方法不以承受任意手工篡改的畸形 dict 为目标。
+  - 这类用例**作为“功能缺陷回归”是不合理的**，不能把它们与真实线上 bug 混排成 37 条失败，也不应阻塞合入；仅对 docstring 承诺或 1 行 `strict=True` 的低成本防线按 **P1/P2 内部不变量加固**处理。
+
+### 2.3 上游 GPU 对照实测证据
+
+在 RTX 4090（`torch 2.4.1+cu121`）与 `pta_213` 内置上游 `torch 2.13.0` 上核对：
+
+- `FloorDiv(x, 0)`：直接抛 `ZeroDivisionError: division by zero`（无法自然构造出零除数节点）。
+- `FloorDiv(x, 0, evaluate=False)` 与 `ModularIndexing(x, 1, 0)` 经 `SizeVarAllocator().simplify(...)`：原样返回 `(x//0)`、`ModularIndexing(x, 1, 0)`，不抛 `ValueError`。
+- `sympy.expand_mul(expr).as_coefficients_dict(x)`：
+  - `x + s0` → `{x: 1, 1: s0}`（`coeff_x = 1`）
+  - `idx * 2 + x` → `{x: 1, 1: 2*idx}`（`coeff_x = 1`，与 `x + s0` 无法区分）
+  - `x + FloorDiv(x, 2)` → `{x: 1, (x//2): 1}`（`coeff_x = 1`）
+  - `FloorDiv(x, 2)` → `{(x//2): 1}`（`coeff_x = None`）
+  - `ModularIndexing(x, 1, 4)` → `{ModularIndexing(x, 1, 4): 1}`（`coeff_x = None`）
+- 上游 GPU `torch.compile(dynamic=True)` E2E：含投影索引的 `view + transpose + contiguous` PASS；空 tensor `(0, 16)` PASS。
+
+---
+
+## 3. 类别分级定义与按影响用例数倒排
+
+### 3.1 级别定义
+
+- **P0（必修功能/语义缺陷）**：真实 `torch.compile` 链路必现或高频触发，导致切分轴错误、Python/C++ 双实现分歧或功能错误。
+- **P1（建议修·边界契约/低成本防线）**：真实主链路极少直接触发，但调用边界存在异常穿透或 1 行 `strict=True` 即可消除隐蔽静默错算。
+- **P2（低优·内部防御性校验）**：真实链路不会产生该输入（上游门禁已拦截或仅手工篡改中间产物触发），仅用于补齐 docstring/防御性校验，不阻塞合入。
+- **Invalid（用例不合理）**：用例前提与动态 shape / 上游 GPU 语义冲突，或与同套基线用例自相矛盾，需先修改/删除用例。
+
+### 3.2 按影响用例数倒排的类别总表
+
+| 倒排 | 原类别 | 总条数 | 类别定级 | 真实链路可达性 | 绕过入口校验？ | 问题概述 | 处理策略 |
+| ---: | --- | ---: | --- | --- | --- | --- | --- |
+| 1 | 类别 1（R3） | **9** | **P0**（7 条）+ **Invalid**（2 条） | 必现（`FloorDiv`/`ModularIndexing`/`Max`/`Min`） | 否（真实进入 `_low_axis_ids`） | `_low_axis_ids` 误判投影/极值/非线性项为 low 轴 | 先改 `sum_with_*` 2 条为双轴断言；源码修 `as_coefficients_dict(*axis_symbols)` |
+| 2 | 类别 6（R3） | **8** | **P2** | 不可达（调用点不传 override） | 是（手工传 `"oops"`/`2.5`） | `build_execution` 未校验 `vector_blocks`/`program_blocks` | P2 补入口正整数/正符号校验；用例降权 |
+| 3 | 类别 7（R6） | **6** | **P2** | 不可达（plan 生成器恒产正值） | 是（`object.__new__` + 篡改 dict） | C++ wrapper 未校验 `grid_target`/`block_sub` > 0 | P2 补 codegen 正性断言与 Python 对齐 |
+| 4 | 类别 10（R6） | **4** | **P2** | 不可达（`symbolic_grouping` 产递增非负） | 是（篡改 dict 直调私有方法） | 非法 bucket 边界未拒绝且测错层级 | P2 前置到 `symbolic_grouping` 校验（含防 `bool`），补测正确层级 |
+| 5 | 类别 3（R4） | **2** | **P1** | 零除数不可达；零模数极难出现 | 是（`evaluate=False` + 跳过 `build_best_plan`） | `_CannotAnalyze` 未在 `rewrite_address`/`_bind_address` 转 `CannotPlanAccess` | 在调用边界补异常转换；用例改测边界而非私有异常 |
+| 6 | 类别 8（R3） | **2** | **P2** | 不可达（`build_best_plan` 已有 `(6,2)` 门禁） | 是（绕过门禁硬拼 7 轴 plan） | `build_roots` 超限负切片静默截断 | P2 入口补长度检查 + `zip(strict=True)` |
+| 7 | 类别 11（R5） | **2** | **Invalid** | 不可达且反伤正常动态 shape | 是（人为置空 `indirect_axes={}`） | 未登记普通符号 `idx` 要求判 `UNKNOWN`/`affine=False` | **先改/删用例**，改测上游 `indirect_vars` 登记完整性 |
+| 8 | 类别 2（R6） | **1** | **P0** | **必现**（`triton_heuristics.py:3963` 真实写入） | 否（真实 plan 字段） | C++ wrapper 静默丢弃 `representative_numel`/`max_grid` | **P0 必修**：C++ lambda 补齐代表值分支或显式拒绝 |
+| 9 | 类别 4（R5） | **1** | **P1** | 正常链路不可达（同源 `CoordinatePlan`） | 是（手工拼不等长坐标/root） | `bind_indirect_axes` 第 63 行 `zip` 缺 `strict=True` | P1 顺手加 1 行 `strict=True` |
+| 10 | 类别 5（R6） | **1** | **P2** | 不可达（`group_id_count` 恒正，Python 侧也需正数） | 是（`object.__new__` + 篡改 `None`） | `_generate_grouped_group_id` 对 `None` 抛 `TypeError` | P2 兼容 `None` 与 `_resolve_group_id` 对齐 |
+| 11 | 类别 9（R3） | **1** | **P2** | 不可达（FakeTensor 阶段已拦截负 shape） | 是（手工构造 `spatial=(-4,)`） | `build_roots` 未拒绝负 spatial extent | P2 仅拒绝 `extent < 0`，保留 `extent == 0` 合法 |
+
+---
+
+## 4. 全部 37 条失败用例逐条分析总表
+
+| # | 文件 | 原始用例名与参数 | 所属类别 | 定级 | 真实链路可达？ | 绕过入口校验？ | 上游 GPU 对照 | 用例合理性 | 结论与建议 |
+| ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[floordiv2]` (`x//2`) | 类别 1 | **P0** | 必现（view/reshape） | 否 | `as_coefficients_dict(x)` 得 `None` | 合理 | 修 `_low_axis_ids` |
+| 2 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[floordiv4]` (`x//4`) | 类别 1 | **P0** | 必现（view/reshape） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
+| 3 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[modular]` (`ModularIndexing(x,1,4)`) | 类别 1 | **P0** | 必现（transpose/view） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
+| 4 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[modular_div2]` (`ModularIndexing(x,2,8)`) | 类别 1 | **P0** | 必现（transpose/view） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
+| 5 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[max]` (`Max(x,1)`) | 类别 1 | **P0** | 可达（pad/clamp 索引） | 否 | 非纯 `x` 项，不判单位步长 | 合理 | 修 `_low_axis_ids` |
+| 6 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[min]` (`Min(x,1)`) | 类别 1 | **P0** | 可达（clamp/slice 索引） | 否 | 非纯 `x` 项，不判单位步长 | 合理 | 修 `_low_axis_ids` |
+| 7 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[pow]` (`x**2`) | 类别 1 | **P0** | 极少见（非线性索引） | 否 | 非线性，不判单位步长 | 合理 | 随类别 1 一并修复 |
+| 8 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[sum_with_modular]` (`x + ModularIndexing(x,1,4)`) | 类别 1 | **Invalid** | 表达式可达，但断言错 | 否 | 差分步长允许非空；与 `low-high or low` 冲突 | **不合理** | 改双轴 `[x+mod, y] -> ('s:1',)` |
+| 9 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[sum_with_floordiv]` (`x + x//2`) | 类别 1 | **Invalid** | 表达式可达，但断言错 | 否 | 同上，与 `test_low_minus_high_rule` 互斥 | **不合理** | 改双轴 `[x+x//2, y] -> ('s:1',)` |
+| 10 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_not_drop_representative_runtime_block_branch` | 类别 2 | **P0** | **必现**（grouped+cpp_wrapper） | 否（真实字段） | NPU 特性；遵循 Py/C++ 一致原则 | 合理 | **P0 必修**：补代表值分支或拒绝 |
+| 11 | `test_r4_invalid_value_guards.py` | `test_zero_divisor_failure_is_catchable_by_planning_contract` | 类别 3 | **P1** | **不可达**（构造期先抛 `ZeroDivisionError`） | 是（`evaluate=False`+跳入口） | 上游 `simplify` 原样保留，不抛 `ValueError` | 测错层级/人为构造 | 在 `rewrite_address`/`_bind_address` 转换异常并改测边界 |
+| 12 | `test_r4_invalid_value_guards.py` | `test_zero_modulus_failure_is_catchable_by_planning_contract` | 类别 3 | **P1** | 极难出现 | 是（跳过 `build_best_plan`） | 上游 `simplify` 原样保留，不抛 `ValueError` | 测错层级 | 同上，在调用边界转 `CannotPlanAccess` |
+| 13 | `test_r5_access_stride_nodes.py` | `test_bind_indirect_axes_must_not_silently_drop_unmatched_coordinate` | 类别 4 | **P1** | 正常链路不可达 | 是（手工不等长输入） | NPU 内部函数；应防 `zip` 静默截断 | 内部防御合理 | 补 `zip(..., strict=True)`（1 行） |
+| 14 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_not_crash_on_absent_group_id_count` | 类别 5 | **P2** | 不可达（Python 侧初始化也需正整数） | 是（`object.__new__`+改 `None`） | NPU 特性 | 伪场景/过度防御 | P2 兼容 `None`，不阻塞合入 |
+| 15 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[zero]` (`0`) | 类别 6 | **P2** | 不可达（主链路不传 override） | 是（直调静态入口传畸形值） | 上游不会传 0 block | 过度防御 | P2 补正整数/正符号校验 |
+| 16 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[negative]` (`-4`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 17 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[float]` (`2.5`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 18 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[string]` (`"oops"`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 19 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_program_block[zero]` (`0`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 20 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_program_block[negative]` (`-2`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 21 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_program_block[float]` (`1.5`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 22 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_program_block[string]` (`"oops"`) | 类别 6 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 23 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_grid_target[0]` | 类别 7 | **P2** | 不可达（生成器恒产正值） | 是（`object.__new__`+篡改 dict） | NPU 特性；Python 侧已拒 | 过度防御 | P2 在 C++ codegen 校验 `> 0` |
+| 24 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_grid_target[-1]` | 类别 7 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 25 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_grid_target[-8]` | 类别 7 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 26 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_block_sub[0]` | 类别 7 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 27 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_block_sub[-1]` | 类别 7 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 28 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_non_positive_block_sub[-32]` | 类别 7 | **P2** | 不可达 | 是 | 同上 | 过度防御 | 同上 |
+| 29 | `test_r3_axis_classification.py` | `test_build_roots_rejects_spatial_axes_beyond_root_limits` (7 spatial) | 类别 8 | **P2** | 不可达（`build_best_plan` 已拦截） | 是（绕过上游门禁） | 上游不靠负切片截断前缀 | 独立入口防御 | P2 补长度校验 + `strict=True` |
+| 30 | `test_r3_axis_classification.py` | `test_build_roots_rejects_reduction_axes_beyond_root_limits` (3 reduction) | 类别 8 | **P2** | 不可达（`build_best_plan` 已拦截） | 是（绕过上游门禁） | 同上 | 独立入口防御 | 同上 |
+| 31 | `test_r3_axis_classification.py` | `test_build_roots_rejects_negative_spatial_extent` (`spatial=(-4,)`) | 类别 9 | **P2** | 不可达（FakeTensor 拦截负 shape） | 是（手工拼负 extent） | 上游 GPU 仅 `0` 合法（实测 PASS） | 过度防御 | P2 拒 `< 0`，保留 `== 0` |
+| 32 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_invalid_bucket_boundaries[(64, 32)]` | 类别 10 | **P2** | 不可达（生成器递增非负） | 是（篡改 dict+测错层） | NPU 特性 | 过度防御/测错层 | P2 前置到 `symbolic_grouping` 校验 |
+| 33 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_invalid_bucket_boundaries[(32, 32)]` | 类别 10 | **P2** | 不可达 | 是 | 同上 | 过度防御/测错层 | 同上 |
+| 34 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_invalid_bucket_boundaries[(-4, 32)]` | 类别 10 | **P2** | 不可达 | 是 | 同上 | 过度防御/测错层 | 同上 |
+| 35 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_reject_invalid_bucket_boundaries[(0, -8)]` | 类别 10 | **P2** | 不可达 | 是 | 同上 | 过度防御/测错层 | 同上 |
+| 36 | `test_r5_access_stride_nodes.py` | `test_unregistered_indirect_symbol_must_not_be_treated_as_affine` (`idx*2+x`) | 类别 11 | **Invalid** | 不可达且反伤 `s0*2+x` | 是（置空 `indirect_axes={}`） | 上游 GPU 仅认 `SymT.TMP`，不判 `UNKNOWN` | **不合理** | **删或改测上游 `indirect_vars` 登记** |
+| 37 | `test_r5_access_stride_nodes.py` | `test_unregistered_indirect_symbol_must_not_allow_affine_ordering` (`idx+2*x+4*y`) | 类别 11 | **Invalid** | 不可达且反伤 `s0+2*x+4*y` | 是（置空 `indirect_axes={}`） | 同上，上游 GPU 保持 `affine=True` | **不合理** | **删或改测上游 `indirect_vars` 登记** |
+
+---
+
+## 5. 实测复现与补充材料
+
+- **环境**：`<target-device>`（A5、`pta_213` conda 环境、`torch 2.13.0+cpu`、`torch_npu 2.13.0+gitc716a65`、`triton 3.6.0`）。
+- **复现命令**：
+  ```bash
+  conda activate pta_213
+  pytest -v --tb=line scripts/repro/dynamic_shape_symbolic_cases_review/test_repro_dynamic_shape_37.py
+  ```
+- **实测结果**：`37 failed in 3.83s`（类别 4 补齐 `mapping.indexing` 后实测返回 `{i0: frozenset()}`，与原始日志完全一致）。
+- **同目录补充材料**：
+  - [原始失败分析与旧版 15 条基线记录](original-failure-analysis.md)
+  - 复现脚本目录：`scripts/repro/dynamic_shape_symbolic_cases_review/`（含 `test_repro_dynamic_shape_37.py` 与 `README.md`）
