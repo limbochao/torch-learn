@@ -15,6 +15,18 @@ title: 问题定位日志
 </div>
 
 <div class="tl-card-grid tl-card-grid-two" markdown="1">
+<article class="tl-feature tl-card-accent-rose" markdown="1">
+<div class="tl-meta">
+  <span class="tl-badge">FX Pass</span>
+  <span class="tl-badge">FBGEMM</span>
+  <span class="tl-badge">NPU</span>
+</div>
+
+### [dtype_optimal_pass 静默降级 to(int64) 导致 fbgemm.bounds_check_indices 类型不匹配](codegen/dtype-optimal-pass-int64-downgrade.html)
+
+通过 NPU_A5 最小复现和 Dynamo/AOT 图对照，定位 `torch_npu` `pre_grad` pass 无条件改写 `to(torch.int64)` 为 `int32` 的根因，并对比上游 GPU 实现给出绕过与修复方案。
+</article>
+
 <article class="tl-feature tl-card-accent-blue" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">MT</span>
