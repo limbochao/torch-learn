@@ -1,12 +1,12 @@
 ---
-title: "NPU_A5 CICD 5 模型 Inductor Triton vs Triton-Experimental 性能分析与优化（2026-12-24）"
+title: "NPU_A5 CICD 7 模型 10 场景 Inductor Triton vs Triton-Experimental 性能分析与优化（2026-12-24）"
 ---
 
-# NPU_A5 CICD 5 模型 `triton` vs `triton_experimental` 性能分析与优化
+# NPU_A5 CICD 7 模型 10 场景 `triton` vs `triton_experimental` 性能分析与优化
 
 ## 1. 核心结论
 
-在 `NPU_A5`（`Ascend950PR`，56 AIV 核，`pta_213_cicd` 环境）上对 5 个 CICD 模型、共 6 个场景（`ElectraForCausalLM` 推理+训练，`BertForMaskedLM` / `DistilBertForMaskedLM` / `LayoutLMForMaskedLM` / `repvgg_a2` 训练）完成 `backend=inductor` 下 `npu_backend=triton` 与 `npu_backend=triton_experimental` 的全量基准测试、profiler 算子级归因及优化验证：
+在 `NPU_A5`（`Ascend950PR`，56 AIV 核，`pta_213_cicd` 环境）上，第一轮对 5 个 CICD 模型、共 6 个场景（`ElectraForCausalLM` 推理+训练，`BertForMaskedLM` / `DistilBertForMaskedLM` / `LayoutLMForMaskedLM` / `repvgg_a2` 训练）完成 `backend=inductor` 下 `npu_backend=triton` 与 `npu_backend=triton_experimental` 的基准测试、profiler 算子级归因及优化验证。第 7 节补充 `DistilBert` 推理、`GPT2` 训练、`GoogleFnet` 推理/训练，最终覆盖 **7 模型、10 场景**；以下核心结论先保留第一轮口径：
 
 1. **对比 `triton_experimental`，`triton` 仅在 `repvgg_a2`（Training）存在显著劣化**（`209.39 ms` vs `155.44 ms`，慢 **34.7%**）：
    - **根因**：`triton` 后端默认开启 `torch._inductor.config.layout_optimization = True`（而 `triton_experimental/__init__.py:72` 显式关闭），导致 `repvgg_a2` 卷积张量被转为 channels-last（NHWC），引发 BatchNorm 退化为大步长 outer-reduction（单步 ~77 ms，占整步 37%，而 eager 仅 6.47 ms）及额外 `Transpose` / layout 转换开销。
@@ -169,15 +169,15 @@ python extract_log.py --log_file xxx.log
 | 模型 | 配置 | Step 1 Loss（Eager vs Compile） | Step 49 Loss（Eager vs Compile） | 结论 |
 |---|---|---|---|---|
 | `BertForMaskedLM` | `triton` 基线 | `10.5172615` vs `10.5172615` | `6.24498` vs `6.24435` | 基线即 `fail_accuracy` |
-| `BertForMaskedLM` | `no_fma + no_div_softmax` | `10.5172615` vs `10.5172615` | `6.24498` vs `6.24435` | **与基线逐 bit 一致（零精度损失）** |
+| `BertForMaskedLM` | `no_fma + no_div_softmax` | `10.5172615` vs `10.5172615` | `6.24498` vs `6.24435` | **本次 49 步 loss 与基线逐 bit 一致** |
 | `BertForMaskedLM` | `hf_combo`（含 `_override_gelu_decomp`） | `10.5172615` vs `10.5172663` | `6.24498` vs `6.25478` | tanh GELU 近似引入 ~5e-6/step 漂移 |
 | `DistilBertForMaskedLM` | `triton` 基线 | `10.4849472` vs `10.4849472` | `4.86743` vs `4.86747` | 基线即 `fail_accuracy` |
-| `DistilBertForMaskedLM` | `no_fma + no_div_softmax` | `10.4849472` vs `10.4849472` | `4.86743` vs `4.86747` | **与基线逐 bit 一致（零精度损失）** |
+| `DistilBertForMaskedLM` | `no_fma + no_div_softmax` | `10.4849472` vs `10.4849472` | `4.86743` vs `4.86747` | **本次 49 步 loss 与基线逐 bit 一致** |
 | `DistilBertForMaskedLM` | `hf_combo`（含 `_override_gelu_decomp`） | `10.4849472` vs `10.4849405` | `4.86743` vs `4.85762` | tanh GELU 近似引入 ~6.7e-6/step 漂移 |
 
 **关键精度发现**：
-1. `_override_softmax_backward_decomp_no_fma()` 与禁用 `div_softmax_pattern`/`mul_softmax_pattern` 在数值上与默认 `triton` **完全无损**（49 步训练 loss 逐 bit 一致），可无风险直接合入默认 `triton` 后端。
-2. `_override_gelu_decomp()` 中 `_use_tanh_approx("none")` 在 `are_compatible_impl_enabled()==False` 时默认走 tanh 近似，会在 50 步训练中引入 ~0.01 的累计 loss 漂移；建议合入默认 `triton` 时，对 `approximate="none"` 默认走其已实现的 Padé `erf` 精确分支（或按 `enable_fast_gelu` 开关控制 tanh 近似），即可兼顾融合收益与数值一致性。
+1. `_override_softmax_backward_decomp_no_fma()` 与禁用 `div_softmax_pattern`/`mul_softmax_pattern` 在本次 49 步训练中与默认 `triton` 的 loss **逐 bit 一致**，未观察到额外 loss 偏移。这不是完整数值等价证明；默认开启前仍需 NaN/Inf、overflow 和多步梯度/参数门禁，不能称为无风险。
+2. `_override_gelu_decomp()` 中 `_use_tanh_approx("none")` 在 `are_compatible_impl_enabled()==False` 时默认走 tanh 近似，会在 50 步训练中引入 ~0.01 的累计 loss 漂移；接入默认 `triton` 时应明确 `approximate="none"` 的数值契约，并保留显式开关。其 Padé `erf` 分支仍是有理近似，**不是数学精确 erf，也不自动保证 bitwise eager 一致**，需单独完成多步训练门禁，见第 8.5 节。
 
 ### 5.3 二轮进阶优化：面向 `1.1x` 目标的实测探索与边界分析
 
@@ -217,23 +217,155 @@ python extract_log.py --log_file xxx.log
 | `_npu_rng_gate()`（`triton_hf_rng_gate`） | 略微回退：`Bert` `302.24 → 303.67 ms`；`Electra` Train `124.46 → 124.73 ms`。 |
 | 将 `aten._softmax.default` 回退至 `aclnnSoftmax`（`triton_hf_softmax_fb`） | 明显劣化：`Bert` `302.24 → 305.91 ms`（+3.67 ms）；`Electra` Train `124.46 → 127.78 ms`（+3.32 ms），因破坏 softmax+dropout 融合引入额外 HBM 读写。 |
 
-#### 5.3.4 距离 `1.1x Eager` 的 Amdahl 天花板分析
+#### 5.3.4 距离 `1.1x Eager` 的剩余优化空间
 
-从 profiler 算子构成看，4 个 HF 训练模型与 `repvgg_a2` 训练的 **Cube 算子（GEMM / Conv）占比极高**，纯 Triton Vector 融合已接近 Amdahl 定律物理极限：
+从 profiler 算子构成看，Cube 算子（GEMM / Conv）占比高，继续压缩 Vector 工作的难度增大。但当前数据**不能证明仅靠 Vector 优化在数学上不可能达到 1.1x**。以下计算仅是设备耗时口径的理想下界，不替代 benchmark 的正式 speedup，也不能直接给不同模型套用同一个 GEMM 地板：
 
-- **`BertForMaskedLM` / `LayoutLMForMaskedLM` Train**：Cube GEMM（`aclnnMm` + `Addmm` + `BatchMatMul`）合计 **`254.43 ms`**，占 Eager 总设备耗时（`312.63 ms`）的 **81.4%**；二轮优化后非 GEMM 总耗时已压至 **`43.63 ms`**。要达到 `1.10x Eager`（`284.2 ms`），还需再削减 `~14 ms`，单纯依靠 Vector 融合已无法满足。
-- **`DistilBertForMaskedLM` Train**：Cube GEMM 合计 **`287.94 ms`**，占 Eager 设备耗时（`329.34 ms`）的 **87.4%**；要达到 `1.10x Eager`（`299.4 ms`），仅靠 Vector 算子优化在数学上无法实现。
-- **突破 `1.10x Eager` 的核心抓手：训练侧 FlashAttention 模式融合（`npu_fusion_attention` / `npu_fusion_attention_grad`）**：
+- **`BertForMaskedLM` Train**：已统计 GEMM 合计 **`254.43 ms`**，对应 Eager 设备耗时 `312.63 ms` 的 **81.4%**。若 GEMM 完全不变，1.1x 的目标为 `284.21 ms`，允许保留 `29.78 ms` 非 GEMM 工作；当前 `43.63 ms` 还需压缩约 `13.85 ms`。理想极限约 `312.63/254.43=1.229x`，所以目标并非数学上不可能，**只是尚无达到它的实测 Vector-only 方案**。LayoutLM 应按自身 profile 独立计算。
+- **`DistilBertForMaskedLM` Train**：已统计 GEMM **`287.94 ms`**，Eager 设备耗时 `329.34 ms`；1.1x 目标 `299.40 ms` 高于 GEMM 地板，仍允许约 `11.46 ms` 非 GEMM 工作。理想极限 `329.34/287.94=1.144x`，余量较小但不是不可能；当前整网实测最佳 `1.021x`，未达 1.1x。
+- **值得验证的候选：训练侧 FlashAttention 模式融合（`npu_fusion_attention` / `npu_fusion_attention_grad`）**：
   - 对比 `ElectraForCausalLM` 推理（之所以达到 `1.362x` Eager，关键在于其 `fx_graph_runnable.py` 已匹配到 `npu_fusion_attention`，12 层总耗时仅 `5.11 ms`）；
-  - 而 HF 训练路径仍走拆开的 `BatchMatMul`（`~20.85 ms`）+ `softmax/dropout`（`~15.25 ms`）= **`~36.1 ms`**。若在 Inductor 训练图补齐 `npu_fusion_attention` + `npu_fusion_attention_grad` 的 pattern fusion，预计可再削减 **`18–22 ms/step`**，直接将 `Bert`/`LayoutLM` Train 推至 **`~1.11–1.12x Eager`**、`Electra` Train 推至 **`~1.15x Eager`**。
+  - HF 训练路径仍有拆开的 `BatchMatMul`（约 `20.85 ms`）+ `softmax/dropout`（约 `15.25 ms`）工作。补齐前反向 pattern fusion 有潜力同时减少 Cube/Vector 和中间张量，但本轮没有训练融合后的整网实测；`18–22 ms/step` 只能列为待验证假设，不能据此宣称已达到 1.1x。
 
 ---
 
 ## 6. 面向 `torch_npu._inductor` 的落地建议
 
-1. **P0（修复 `repvgg_a2` 劣化并反超 Eager / TE）**：在默认 `triton` 后端初始化路径同步设置 `torch._inductor.config.layout_optimization = False`（与 `triton_experimental/__init__.py:72`、`npu_inductor_plugin.py:54` 对齐），并评估对 BatchNorm 前反向保留 CANN 回退（`triton_bn_fallback`），可将 `repvgg_a2` 训练从 `209.39 ms` 降至 **`86.38 ms`（`1.037x` Eager / `1.80x` TE）**。
-2. **P0（消除 HF 训练 4.3–17.0 ms 的 FMA 双次执行）**：在 `torch_npu/_inductor/decomposition.py` 的 `_register_triton_decompositions()` 中调用 `_override_softmax_backward_decomp_no_fma()`，零精度损失。
-3. **P1（消除 HF Attention 5.8–6.2 ms 的双 `amax` + 4D `isfinite` 开销）**：在 NPU Inductor 后端禁用上游 `joint_graph` 的 `div_softmax_pattern` / `mul_softmax_pattern`（或增加 NPU guard），零精度损失，且减少编译时间。
-4. **P1（开启 `gelu` 融合）**：在 `_register_triton_decompositions()` 中启用 `_override_gelu_decomp()`，同时建议默认对 `approximate="none"` 使用 Padé `erf` 精确路径，避免多步训练累计漂移。
+1. **P0（修复 `repvgg_a2` 劣化并反超 Eager / TE）**：对已验证场景采用 `torch._inductor.config.layout_optimization = False`，配合 BatchNorm 前反向 CANN 回退（`triton_bn_fallback`），可将 `repvgg_a2` 训练从 `209.39 ms` 降至 **`86.38 ms`（`1.037x` Eager / `1.80x` TE）**。默认策略应评估 model/shape/layout guard，不据此全局关闭所有 CNN 的布局优化。
+2. **P0（消除 HF 训练 4.3–17.0 ms 的 FMA 双次执行）**：在 `torch_npu/_inductor/decomposition.py` 的 `_register_triton_decompositions()` 中调用 `_override_softmax_backward_decomp_no_fma()`；本次 49 步 loss 与基线一致，仍需特殊值、梯度和参数更新门禁。
+3. **P1（消除 HF Attention 5.8–6.2 ms 的双 `amax` + 4D `isfinite` 开销）**：禁用上游 `joint_graph` 的 `div_softmax_pattern` / `mul_softmax_pattern`，优先增加 NPU guard；本次未观察到额外 loss 偏移，不代表完整数值等价。
+4. **P1（开启 `gelu` 融合）**：评估在 `_register_triton_decompositions()` 中成对接入 GELU 前反向分解；对 `approximate="none"` 明确 compatible/Padé-erf 与 tanh 的选择契约，保留开关并验证多步训练，不能把 Padé 近似称为精确或无漂移路径。
 5. **P1（恢复 `nll_loss` / `_log_softmax_backward_data` 分解实现 CrossEntropy 融合）**：从 `_register_triton_decompositions()` 的排除列表中移出上述 3 个算子（配合大词表 reduction 预设 tiling 避免编译膨胀），实测全 HF 场景再降 `0.6–5.9 ms`、峰值显存骤降 **`2.0–4.0 GB`**，全部反超 Eager。
-6. **P2（冲击 `>= 1.1x Eager` 的结构性优化）**：在 Inductor 训练图补齐 `npu_fusion_attention` + `npu_fusion_attention_grad` 模式融合（打破 Cube 占比 81%–87% 下的 Vector 融合天花板），同时修复 `TORCHINDUCTOR_NPU_FAST_LAUNCH` 接口兼容问题与 `triton_experimental` 的 `getitem` / `triton_unk_fused_*` 缺陷。
+6. **P2（冲击 `>= 1.1x Eager` 的结构性优化）**：在 Inductor 训练图验证 `npu_fusion_attention` + `npu_fusion_attention_grad` 模式融合，探索高 GEMM 占比下的剩余空间；该候选尚无整网实测。另评估 `TORCHINDUCTOR_NPU_FAST_LAUNCH` 接口兼容与 `triton_experimental` 的 `getitem` / `triton_unk_fused_*` 缺陷。
+
+---
+
+## 7. 扩测补充：新增 4 场景（`DistilBert` 推理、`GPT2` 训练、`GoogleFnet` 推理/训练）
+
+在相同环境（`NPU_A5`、`pta_213_cicd`、PR `#51973`）与相同目标（`>= 1.1x Eager` 或 `>= 1.1x triton_experimental`）下，补充测试了 4 个新场景；结合前序 4 个已测 HF 训练场景，覆盖全部 8 个 HF 目标场景。
+
+### 7.1 新增 4 场景实测基准对比（`triton` vs `triton_experimental`）
+
+| 模型 | 场景 | BS | Eager avg / dev (ms) | `triton` abs / dev (ms) | `triton` speedup | `triton_experimental` abs / dev (ms) | `triton_experimental` speedup | `triton` vs `TE` 结论 |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `DistilBertForMaskedLM` | Infer | 128 | 110.86 / 106.61 | 105.60 / 105.23 | **1.015x** | 202.36 / 212.43 | 0.531x | `triton` 快 **1.92x**（TE 瓶颈：`triton_unk_fused_addmm_gelu_view_4` 94.86 ms） |
+| `GPT2ForSequenceClassification` | Train | 4 | 172.66 / 168.42 | 190.81 / 189.20 | **0.893x** | 669.35 / 666.78 | 0.256x | `triton` 快 **3.51x**（TE 瓶颈：`triton_unk_fused_matmul_backward_18` 300.56 ms） |
+| `GoogleFnet` | Infer | 16 | 88.57 / 85.32 | 78.77 / 78.30 | **1.085x** | 118.70 / 117.98 | 0.722x | `triton` 快 **1.51x**（TE 瓶颈：`triton_unk_fused_add_addmm_mul_pow_tanh_view_3` 44.13 ms） |
+| `GoogleFnet` | Train | 16 | 329.37 / 258.45 | 279.24 / 278.64 | **0.929x** | **FAIL**（warmup 报错） | N/A | `triton` 跑通，`TE` 报 `AssertionError: <built-in function getitem> is not an OpOverload` |
+
+**基线结论**：4 个新增场景中 `triton` 全面领先 `triton_experimental`（无相对 TE 劣化），但 `GPT2ForSequenceClassification` 训练（`0.893x`）与 `GoogleFnet` 训练（`0.929x`）仍显著弱于 Eager。
+
+### 7.2 新定位的 2 个高价值根因与优化结果
+
+1. **`GoogleFnet` 训练 — `aten.select_backward` 分解导致 `X1BLOCK_SUB=2` 严重退化（单核 `50.67 ms` / 占整步 18.2%）**：
+   - **根因**：`GoogleFnet` 使用 `fft_fftn` + `view_as_real`，反向产生 `aten.select_backward`（把 `[16, 512, 768]` 实数梯度嵌入 `[16, 512, 768, 2]` 复数实部、虚部填 0）。默认 `_register_triton_decompositions()` 已排除 `aten.slice_backward`，但**遗漏了 `aten.select_backward`**，导致 Inductor 生成 `size_hints={'y0': 6291456, 'x1': 2}`、`X1BLOCK_SUB=2` 的 2D `simt_template` pointwise kernel（`triton_poi_fused_select_backward_view_as_compl_11`）。内维仅 8 字节严重违背 Ascend UB 32B 对齐，12 次调用共耗 **`50.67 ms`**。
+   - **优化（`triton_fnet_opt` = `hf_ce_real` + 排除 `aten.select_backward`）**：将 `aten.select_backward` 移出分解表回退 CANN 并叠加 CrossEntropy 融合后，单步耗时从 **`279.24 ms → 228.24 ms`**（**-51.00 ms / -18.3%**，dev **`278.64 → 226.05 ms`** vs Eager `259.31 ms`），直接跃升至 **`1.143x` Eager**，编译时间 `160.1 s → 144.2 s`，峰值显存 `10.13 → 8.01 GB`（**-2.12 GB**，远低于 Eager `12.73 GB`）。精度与基线一致（基线自身在 PR `#51973` 50 步下即 `fail_accuracy`，Step 1 loss 与基线逐 bit 一致）。
+2. **`GPT2ForSequenceClassification` 训练 — FMA（`16.89 ms`）+ `r1=4096` 外维归约走 `persistent_reduction`（`20.49 ms`）**：
+   - **根因**：除共性的 `_softmax_backward_data` FMA（`aclnnAdd` 10.27 ms + `aclnnMul` 6.62 ms = `16.89 ms`）外，GPT2 反向存在大量 `x0=2304/3072, r1=4096` 的大外维归约（`triton_per_fused_add_mul_pow_sum_tanh_tanh_bac_6` 9.78 ms + `triton_per_fused_sum_view_13` 7.33 ms + `triton_per_fused_native_dropout_backward_sum_v_4` 3.38 ms = `20.49 ms`），Inductor 默认将其编译为 `persistent_reduction`（`triton_per`），在 AIV UB 容量受限下造成严重访存/重计算退化。
+   - **优化**：
+     - 仅启用 `triton_hf_combo`（消除 FMA）：`190.81 ms → 169.75 ms`（**-21.06 ms**，`1.007x` Eager / `3.94x` TE，`pass_accuracy`）；
+     - 进一步设置 `torch._inductor.config.triton.persistent_reductions = False`（`triton_gpt2_nopersist`，将外维大归约转为分块循环 `triton_red`）：再降 **-20.85 ms** 至 **`148.90 ms`**（相对基线 **-41.91 ms / -22.0%**，达到 **`1.145x` Eager / `4.50x` TE**），峰值显存 `9.25 → 9.07 GB`（低于 Eager `10.31 GB`），**`pass_accuracy`**。
+3. **`DistilBertForMaskedLM` 推理与 `GoogleFnet` 推理 — `triton_hf_ce_real`**：
+   - `DistilBert` Infer：`aclnnGeluV2`（2.08 ms）与 `triton_poi_fused_addmm_4`（1.27 ms）融合成 `triton_poi_fused_addmm_gelu_view_4`（1.36 ms），同时 `log_softmax`（3.08 ms）与 `nll_loss` 融合为 `1.91 ms`；整步从 `105.60 ms → 102.87 ms`（dev `105.23 → 102.05 ms`，**`1.053x` Eager / `1.97x` TE**），显存 **`4.56 → 2.59 GB`**（**-1.97 GB**），**`pass_accuracy`**。
+   - `GoogleFnet` Infer：dev `78.30 → 78.17 ms`（**`1.086x` Eager / `1.50x` TE**），显存 **`2.79 → 1.74 GB`**（**-1.05 GB**），**`pass_accuracy`**。
+
+### 7.3 全部 8 个 HF 目标场景最终达成汇总
+
+| 模型 | 场景 | 最优方案 | 基线 `triton` (ms) | 优化后 (ms) | 总收益 | 最终 vs Eager | 最终 vs `TE` | 峰值显存（基线 → 优化后） | 精度验证 | `1.1x` 目标状态 |
+|---|---|---|---:|---:|---:|---:|---:|---|---|---|
+| `GPT2ForSequenceClassification` | Train | `triton_gpt2_nopersist` | 190.81 | **148.90** | **-41.91 ms (-22.0%)** | **1.145x** | **4.50x** | 9.25 → **9.07 GB** | `pass_accuracy` | **双达标** |
+| `GoogleFnet` | Train | `triton_fnet_opt` | 279.24 | **228.24** | **-51.00 ms (-18.3%)** | **1.143x** | TE 失败 | 10.13 → **8.01 GB** | 同基线 | **达标（`>=1.1x Eager`）** |
+| `GoogleFnet` | Infer | `triton_hf_ce_real` | 78.77 | **79.20**（dev **78.17**） | 显存 -1.05 GB | **1.086x** | **1.50x** | 2.79 → **1.74 GB** | `pass_accuracy` | **达标（`>=1.1x TE`）** |
+| `DistilBertForMaskedLM` | Infer | `triton_hf_ce_real` | 105.60 | **102.87** | **-2.73 ms (-2.6%)** | **1.053x** | **1.97x** | 4.56 → **2.59 GB** | `pass_accuracy` | **达标（`>=1.1x TE`）** |
+| `ElectraForCausalLM` | Train | `triton_hf_ce_real` | 144.56 | **120.95** | **-23.61 ms (-16.3%)** | **1.025x** | **22.3x** | 17.13 → **15.12 GB** | `pass_accuracy` | **达标（`>=1.1x TE`）** |
+| `LayoutLMForMaskedLM` | Train | `triton_hf_ce_real` | 329.01 | **298.36** | **-30.65 ms (-9.3%)** | **1.032x** | **3.15x** | 16.47 → **14.45 GB** | `pass_accuracy` | **达标（`>=1.1x TE`）** |
+| `BertForMaskedLM` | Train | `triton_hf_ce_real` | 329.44 | **300.64** | **-28.80 ms (-8.7%)** | **1.047x** | TE 失败 | 17.32 → **15.29 GB** | 同基线 | 未达标；尚无进一步实测方案 |
+| `DistilBertForMaskedLM` | Train | `triton_hf_ce_real` | 335.95 | **324.00** | **-11.95 ms (-3.6%)** | **1.021x** | TE 失败 | 17.59 → **13.57 GB** | 同基线 | 未达标；GEMM 占比高但非数学不可能 |
+
+**补充落地建议（P0）**：
+- 在 `torch_npu/_inductor/decomposition.py` 的 `DECOMPOSITION_OVERLOAD_OP` 中，紧邻 `aten.slice_backward` 补上 **`aten.select_backward`**（修复 `GoogleFnet` `50.67 ms` 退化，立即带来 **+18.3%** 提速）。
+- 在 NPU Inductor reduction 调度中，对**大外维归约**（如 `r1 >= 1024` 且 `x0` 较大、`stride(r1) > 1`）禁用 `persistent_reduction` 转走分块 `triton_red`（实测 `GPT2` 训练直接再省 **`20.85 ms`**、突破 **`1.145x` Eager**）。
+
+---
+
+## 8. 优化点说明、CNN 布局证据与 GELU 配置边界
+
+### 8.1 三个优化点具体做什么？TE 是否也有增量？
+
+| 优化点 | 改动与作用 | 已有实测 / TE 增量边界 |
+|---|---|---|
+| 禁用 `div_softmax_pattern` / `mul_softmax_pattern` | 取消上游对 `softmax(x / scale)` / `softmax(x * scale)` 的完整改写，回到原稳定 softmax；不是直接删掉有限值保护。该改写在 NPU 多出对原值/缩放值的双 `amax`、`isfinite` 和 4D 中间核，其减少 scale 工作的收益抵不过额外归约/访存/launch。 | Electra 的 `no_fma + gelu` 到 `hf_combo` 为 **130.99 → 124.46 ms**，增量约 **6.53 ms**；Bert/Layout 的对应 kernel 归因约 5.8–6.2 ms/step。TE 仍走上游 joint_graph，源码上也有消除这些工作量的空间，但**没有 TE 单开此项的整网净收益实测**；不能把推断当测试结果。 |
+| repvgg BN 回退 CANN | 不分解 BN 前反向，让 `aclnnBatchNorm` / `BatchNormGradV3` 执行统计和梯度，同时保留 Triton 对 add/relu/threshold 的融合；配合 NCHW 布局。 | `triton` 关闭 layout 后 **91.94 → 86.38 ms**，额外 **5.56 ms**；相对原基线共降 **123.01 ms**。TE 的 44.46 ms/step BN backward 组说明有优化空间，但**没有 TE+BN-fallback 实测**，不能把 `triton` 的 86.38 ms 写成 TE 的结果。 |
+| 恢复 `nll_loss` / `_log_softmax_backward_data` 分解 | 把三个算子从 default triton 的分解排除表移出，恢复 ATen 子图，使 log-softmax + target gather + loss/梯度融合，避免完整 `logP` / `dlogP` 物化和 fallback。需配合大词表 reduction 的有效 tiling，不能只看 fusion 数量。 | 在 `hf_combo` 上再省 **0.6–5.9 ms**，显存减少 **2.0–4.0 GB**。TE 已允许这些分解，**没有“恢复分解”的增量**；Electra 的 1443.35 ms 融合核是其 tiling/调度退化，分解表相同不代表性能相同。 |
+
+上游 pattern 的“优化”不是对所有设备都保证更快。当前 NPU 子图里已有 scale/softmax 融合能力，重写却增加归约、条件选择和中间张量，收益与成本的平衡不同于上游假设。已有有限输入和训练序列的精度结果不能替代对 NaN/Inf、overflow 等特殊输入的完整数值证明。
+
+### 8.2 当前优先价值较高的方向
+
+| 优先方向 | 实际结果 | 落地边界 |
+|---|---|---|
+| repvgg 的 NCHW + BN 回退 | **209.39 → 86.38 ms**，总降 58.7%，**1.80x TE / 1.037x Eager** | `pass_accuracy`；并非达到 1.1x Eager。不能外推所有 CNN 都应关闭布局优化。 |
+| GPT2 大 outer 禁用 persistent | `hf_combo` **169.75 → 148.90 ms**，再省 20.85 ms；相对基线总降 22.0%，**1.145x Eager / 4.50x TE** | `pass_accuracy`；优先做 shape/stride-aware guard，而不是所有 reduction 一刀切禁用。 |
+| GoogleFnet `select_backward` 回退 + CE | **279.24 → 228.24 ms**，降 18.3%，**1.143x Eager**；显存 -2.12 GB | 整网 accuracy 仍是**同基线失败**，性能达标不能当作正确性门禁通过。 |
+| softmax backward 无 FMA 分解 | 消除已归因的 **4.3–17.0 ms/step** fallback 工作 | TE 已有实现，接入 default triton 有价值；保持实际数值/多步训练检查。 |
+| 禁用上游 div/mul-softmax 重写 | 约 **5.8–6.2 ms/step** 的归约/中间核空间，Electra 组合消融 +6.53 ms | TE 净收益尚未单独测，需保留特殊值语义。 |
+| CE 分解恢复 | **0.6–5.9 ms/step** + **2.0–4.0 GB** 显存收益 | 分解与 tiling 一起评估，避免 TE 型大融合慢核。 |
+
+GELU 融合属于后续小幅但普适的候选：已有局部 kernel 合并证据，但默认开启策略必须经过第 8.5 节门禁。上表不把组合收益重复计入每一个单项。
+
+### 8.3 `layout_optimization`：是否针对 CNN？关闭后所有 outer 会消失吗？
+
+- **是卷积布局选择优化，不是 NPU 卷积加速保证。** PyTorch 配置由 `TORCHINDUCTOR_LAYOUT_OPTIMIZATION=0/1` 控制，导入配置前设置；运行中可设 `torch._inductor.config.layout_optimization=False/True`。`TORCHINDUCTOR_FORCE_LAYOUT_OPT` 是另一强制开关，不能混为同一项。实际是否改 channels-last 还受图和 shape 决策影响。
+- **关闭后不可能让所有 outer reduction 消失。** 它只改变布局选择，不消除训练的 bias/LayerNorm 参数梯度 sum。Bert/Layout 的 `r=8192`、Distil/Electra 的 `r=16384` 和 GPT2 的 `r=4096` outer 都是具体反例；GPT2 的 persistent 还需要单独改 reduction 调度。第 4.1 节“消失”仅指本次 repvgg 的 NHWC BN 分组和观测到的转置，不是全后端的全称结论。
+- **先不看 Vector 拖累，CNN 卷积本体也没有明显获益。** repvgg Conv Fwd+Bwd 为 Eager ~56.5 ms、layout=True 56.09 ms、layout=False 56.85 ms，基本同一量级；layout=True 另有 `aclnnConvolution_TransposeAiCore_Transpose` **66 次/step、5.16 ms**，没有足够卷积加速覆盖搬运。不能把 BN 的巨大回退当作“卷积算法加速”。
+- **这些模型的实际例子：** repvgg 的 `[128,64,112,112]` 等 Conv 输出被改为物理 channels-last，后续 BN 的 r轴变成 stride=C 的 outer；Bert/Distil/Electra/GPT2/Fnet/LayoutLM 本次子图是 Transformer/FFT 和参数梯度，没有 CNN 卷积路径，不能期待这个开关给它们提供 CNN 收益。
+
+### 8.4 `aclnnConvolution` 是否“永远转回 NCHW 后算”？公开代码能证明什么？
+
+**这句全称表述不成立，不能当作已证明的底层事实。** 应区分逻辑 shape/view format、PyTorch memory_format/物理 stride、CANN 私有 format 和硬件内部 layout。
+
+公开证据来自 [cann/ops-nn 官方源码入口](https://gitcode.com/cann/ops-nn/tree/master/conv/convolution_forward)，可访问的 [GitHub mirror 固定快照](https://github.com/XtangEver/cann-ops-nn/tree/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward)。该公开提交不等于已证明安装的 CANN 9.2.0 二进制逐行来自同一版本。
+
+1. [API input/weight 文档](https://github.com/XtangEver/cann-ops-nn/blob/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward/docs/aclnnConvolution.md#L95) 声明 `NCL/NCHW/NCDHW`，同时支持非连续 Tensor；[FormatChecker](https://github.com/XtangEver/cann-ops-nn/blob/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward/op_host/op_api/aclnn_convolution.cpp#L1119) 检查 `GetViewFormat()` 的逻辑契约，不是直接证明物理 NCHW。
+2. [CommonPreProcess](https://github.com/XtangEver/cann-ops-nn/blob/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward/op_host/op_api/aclnn_convolution.cpp#L2215) 的普通分支请求 `Contiguous(input/weight)`，之后 Cast；只有 `changeFormat=true` 才 TransData。已有连续输入未必实际复制；非 ND 的 TransData 目标可为 `NC1HWC0/FRACTAL_Z`，不是“始终转 NCHW”。
+3. [Conv2dImpl::PreProcess](https://github.com/XtangEver/cann-ops-nn/blob/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward/op_host/op_api/aclnn_convolution.cpp#L4173) 存在 HWNC 特殊 stride 跳过 input Contiguous 的分支；ND/DAV_3510 的一般 TransData 也关闭。HWNC stride `(C,1,N*C*W,N*C)` 与普通 channels-last `(C*H*W,1,C*W,C)` 不同，本次 repvgg B128 不匹配前者，不能据此宣称本例零拷贝。
+4. [Conv2dV2NCHW](https://github.com/XtangEver/cann-ops-nn/blob/01a4acd66abcbc1661b92df37e2d0dbda1dbc117/conv/convolution_forward/op_host/op_api/convolution.cpp#L567) 按 input storage/original format 分配 output 并调用 Conv2dWithFlag；函数名本身不能证明硬件“绝不原生 NHWC”。
+
+**本例可验证的结论**是：常规逻辑 NCHW 卷积接收 channels-last stride 存在连续化成本风险；实测 repvgg 确有转置开销而卷积本体基本不变。判断 CNN layout 收益应逐例统计真实 Contiguous/Transpose/TransData/ViewCopy 与 Conv2DV2 路径，不再使用“所有 CANN 卷积都先转 NCHW”的假设。
+
+### 8.5 `_override_gelu_decomp()` 与 fast GELU 开关并不等效
+
+以下依据 `pta_213_cicd` **实际安装源码快照**，不是另一个开发分支的实现：`decomposition.py` SHA256=`d4fd880e19c882e795bdc9cd33ece27e187699d98fbcd9dba9c59dd31a7b4d00`，`config.py` SHA256=`dec7d9fbc93972f4ade7a71376e8452e256fc82a27eea67caf9aca2f0f5d630f`。源码入口可参考 [torch_npu decomposition.py](https://gitcode.com/Ascend/pytorch/blob/master/torch_npu/_inductor/decomposition.py) / [config.py](https://gitcode.com/Ascend/pytorch/blob/master/torch_npu/_inductor/config.py)，master 的行号与快照可能不同。
+
+| 行为 | `TORCHINDUCTOR_ENABLE_FAST_GELU=1` | `_override_gelu_decomp()` |
+|---|---|---|
+| 注册范围 | 只在 default triton 注册器中重新注册 `aten.gelu` | 同时替换 Inductor 表中的 `erf`、`gelu`、`gelu_backward` |
+| 前向 | `x*sigmoid(beta*(x+0.044715*x^3))`，none/tanh 都强制 tanh 近似 | tanh 分支 `x/(1+exp(-beta*(x+0.044715*x^3)))`，另有 clipped Padé-erf 分支 |
+| compatible | 不读取 | none 在 compatible=false 时 tanh，true 时 Padé-erf；tanh 总走 tanh |
+| dtype | 没有显式 FP32 cast | 非 FP32 前向先转 FP32 再转回，包括 FP64，不能忽略降精度风险 |
+| 反向 | 不同步替换既有 `gelu_backward` | 成对替换相应分支，tanh backward 对不稳定中间 `resp` 的 NaN 做稳定化 |
+
+其中 `beta=sqrt(8/pi)`。FP32、compatible=false 时两个前向在实数数学上属于同类 tanh GELU，但 graph、舍入、反向和 codegen 不相同；compatible=true 时 none 的数学分支也不同。**所以不只是评估“需不需要默认开 fast flag”就够了，也不能无条件用 helper 替代 flag。**
+
+可以共享底层数学实现，但应保留 opt-in/default-off 契约，明确 none 精度策略、成对注册前反向、验证 dtype/compatible 分支及缓存生命周期。helper 无 device guard 且改共享 Inductor 表，其 erf 副作用会影响独立 erf/erfc，不局限于模型 GELU。helper 本身不改 expm1；注册器其它位置的 `exp(x)-1` 是独立事项。Padé-erf 是裁剪有理近似，不等于数学精确 erf。
+
+**已有收益场景与归因限制：**
+
+- Electra **训练**适配含 helper 的组合有收益：`no_fma + gelu` **144.56 → 130.99 ms**，`hf_combo` 再到 **124.46 ms**；但本轮**没有固定其它开关的 override-only / fast-flag-only 整网消融**，不能把 13.57 ms 或 20.10 ms 全归给 GELU。
+- Electra **推理**有 addmm bias + GELU 融合证据，`hf_combo` **32.40 → 31.05 ms**；Bert/LayoutLM/DistilBert **训练**也有原独立 GELU 消除和组合收益，见第 4.2、5.1 节。
+- DistilBert **推理**有更清晰局部证据：`aclnnGeluV2` 2.08 ms + addmm pointwise 1.27 ms → fused 1.36 ms，局部约省 **1.99 ms**；最终 **105.60 → 102.87 ms** 还含 CE，不能全部归因 GELU。
+- GPT2 / GoogleFnet 已有显式 pow/tanh 图的收益不应自动记为 helper 收益；GoogleFnet 主要净收益已定位为 select_backward 回退。
+
+默认化之前需要独立 baseline/flag-only/override-only 的同配置整网测试，覆盖 forward、显式 backward、梯度、多步 loss，以及 none/tanh × compatible false/true × FP32/FP16/BF16 和极值/NaN/Inf。已有 combo 与基线相近的精度不构成“无风险默认开启”的证明。
+
+## 9. 独立 kernel 抽取交付
+
+已提供 [83 个逐 kernel 独立复现文件与说明](../../../../scripts/repro/cicd/a5_kernel_extract_20261224/README.md)：33 个 selected SIMT_ONLY、38 个其它 ordinary 大 R outer、12 个 GPT2 persistent/nopersist 对照。原 metadata 精确 `npu_kernel_type=simt_only` 命中为 0，必须区别于选中 `compile_mode=simt_only`。
+
+**83/83 原 shape CPU eager 与独立参考通过**；NPU fullgraph 编译/精度累计 **77 PASS、3 precision FAIL、2 timeout、1 interrupted**，逐项终态与定向对照见 [manifest](../../../../scripts/repro/cicd/a5_kernel_extract_20261224/manifest.json)。三个 selected BN 末端输出仍精度失败，其中 04 有重新生成 pointwise 的访问映射证据；不能泛化为原 SIMT DSL 或整网失败。
+
+ordinary 大 R BN 的 01/02 全量分块 input post-state 复测通过，03/04 各 600 秒超时且精确阶段未捕获，05 因设备告警主动中止。收尾时 7 张卡均为 Alarm，仅停止了本任务进程，没有 reset 卡或重跑历史 PASS。这三例是 **NPU 验证未完成**，不是已证实的 precision FAIL，也不影响前面已经完成的整网性能数据。
+
+卡 2 在任务停止后仍有 AIV RAS 告警；卡 4/5/6 为不同的 UB Link 告警，不能描述成“7 卡全部 AIV 故障”。对低负载卡 4 仅做一次单卡探测，import/init 通过，但小算子同步 60 秒超时，未验证数值、未恢复模型队列；完整探测日志保留在项目外 `kernel_extract_validation/all_cases/card4_probe`。
+
+这组复现保留原 DSL，不强制原 winner，也不把单图重新编译等同于原 Triton kernel 的直接重放或新的整网性能基线。

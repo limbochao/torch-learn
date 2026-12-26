@@ -23,5 +23,5 @@ title: CICD 性能分析
 - [MobileBertForMaskedLM](models/MobileBertForMaskedLM.md#train)：
   Train 第一项按 Inductor IR、runtime 候选生成、等价归约复用分别解释 outer reduction 问题，附 DSL 与收益估算；
   `_20` 保留 GPU 收益核验边界，`_0` 分段无收益。
-- [NPU_A5 5 个 CICD 模型 `triton` vs `triton_experimental` 性能分析与优化（2026-12-24）](a5-triton-vs-triton-experimental-20261224.md)：
-  覆盖 `BertForMaskedLM`、`DistilBertForMaskedLM`、`ElectraForCausalLM`（Train/Infer）、`LayoutLMForMaskedLM`、`repvgg_a2` 共 6 个场景的实测基准、`triton` 相对 `triton_experimental` 劣化定位及优化验证。
+- [NPU_A5 7 个 CICD 模型、10 场景 `triton` vs `triton_experimental` 性能分析与优化（2026-12-24）](a5-triton-vs-triton-experimental-20261224.md)：
+  覆盖 `BertForMaskedLM`、`DistilBertForMaskedLM`、`ElectraForCausalLM`、`GPT2ForSequenceClassification`、`GoogleFnet`、`LayoutLMForMaskedLM`、`repvgg_a2`；包含实测基准、优化/精度边界、CNN 布局源码证据和 83 个独立 kernel 复现入口。
