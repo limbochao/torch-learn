@@ -214,5 +214,6 @@ Python 侧 `resolve_grouped_runtime_block` 接收 `axis_numel`、`expected_grid`
 
 同目录补充材料：
 
+- [剩余 29 条非 P0 用例逐项排查：问题点、校验位置与正常调用链](non-p0-case-callchain-analysis.md)
 - [原始失败分析与旧版 15 条基线记录](original-failure-analysis.md)
 - 复现脚本与说明：`scripts/repro/dynamic_shape_symbolic_cases_review/`（含 `test_repro_dynamic_shape_37.py` 与 `README.md`）
