@@ -32,7 +32,7 @@ title: 动态 shape 符号用例原始失败分析记录（重构版 37 条 + �
 1. **类别 1（R3，9 条）**：`test_projected_or_nonlinear_term_must_not_be_low`
    - 参数：`floordiv2`、`floordiv4`、`modular`、`modular_div2`、`max`、`min`、`pow`、`sum_with_modular`、`sum_with_floordiv`。
    - 步骤：用 `x = nonneg_sym("x")` 构造 9 个表达式，调用 `_low_axis_ids([expr], [("s:0", x)])`。
-   - 原始预期：`()`；实际输出：全部返回 `('s:0',)`（根因：`split_tiling.py:85-101` `as_coefficients_dict()` 未传 gens）。
+   - 原始预期：`()`；实际输出：全部返回 `('s:0',)`（根因：`split_tiling.py` 的 `_low_axis_ids` 仅以 `coefficient == 1 and len(symbols) == 1` 判断 low，误把 `FloorDiv(x, 2)`、`ModularIndexing(...)`、`Max`/`Min`、幂项等只含一个自由符号的复杂项当成纯轴符号）。
 2. **类别 2（R6，1 条）**：`test_cpp_wrapper_must_not_drop_representative_runtime_block_branch`
    - 步骤：构造 `runtime_block_rules` 含 `("representative_numel", 4096)`、`("max_grid", 4)` 的 plan，调用 `_generate_grouped_selection`。
    - 原始预期：生成代码体现代表值分支（含 `4096`）或显式拒绝；实际输出：只生成三参 lambda 与三参调用，不含 `4096`。

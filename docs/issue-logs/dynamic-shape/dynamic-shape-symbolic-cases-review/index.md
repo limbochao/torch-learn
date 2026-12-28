@@ -1,19 +1,21 @@
 ---
-title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU 对照与修复优先级
+title: 动态 shape 符号用例（重构版）37 条失败审查、自然可达性与修复优先级
 ---
 
 # 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU 对照与分级结论
 
-本文归档 NPU Inductor 动态 shape 符号重构版（`test_r1`～`test_r7`）中 11 类共 37 条失败用例的实测复现、**用例合理性审查（逻辑自洽 + 上游 PyTorch GPU 对照 + 真实链路可达性）**、类别分级，以及**全部 37 条用例的逐条分析总表**。
+本文归档 NPU Inductor 动态 shape 符号重构版（`test_r1`～`test_r7`）中 11 类共 37 条失败用例的实测复现、**用例合理性审查（逻辑自洽 + 上游 PyTorch GPU 对照 + 正常入口自然可达性）**、类别分级、P0 修复评估，以及**全部 37 条用例的逐条分析总表**。
 
 ## 1. 核心结论
 
-1. **最新 NPU `master` 100% 复现**：在 `<target-device>`（A5、`pta_213` conda 环境、`torch 2.13.0+cpu`、`torch_npu 2.13.0+gitc716a65`、`triton 3.6.0`）上按 11 类 37 条步骤实测，**37/37 全部命中失败**，报错类型、返回值与源码位置与原始失败分析完全一致。
-2. **用三把尺子重审后，真实高价值问题仅 2 类（8 条）**：
-   - **P0（真实编译/运行链路必现，共 8 条）**：类别 1 中的 7 条（`_low_axis_ids` 误判投影/极值/幂项为 low 轴）+ 类别 2 的 1 条（C++ wrapper 静默丢弃 `representative_numel`/`max_grid`，造成 Python 与 C++ 分歧）。
-   - **P1（小改动高收益的边界/内部不变量加固，共 3 条）**：类别 3（`rewrite_address`/`_bind_address` 异常转换，2 条，用例需改测调用边界）+ 类别 4（`bind_indirect_axes` 补 `strict=True`，1 条）。
-   - **P2（真实链路不会触发的过度防御/绕过门禁负向用例，共 22 条）**：类别 5（1）、类别 6（8）、类别 7（6）、类别 8（2）、类别 9（1）、类别 10（4）。不应按真实功能 bug 计数或阻塞合入，可低优顺手补防御或改写测试层级。
-   - **Invalid（用例前提或断言本身不合理，共 4 条）**：类别 11（2 条）与类别 1 的 `sum_with_modular` / `sum_with_floordiv`（2 条）。**必须先改/删用例，绝不能按字面改源码**。
+1. **最新 `torch_npu 2.13` 日构建仍在 37 条失败复现集中 100% 复现**：在 `NPU_A5` 的 `pta_213_case` 环境安装 `torch-learn` 下载的 `torch_npu 2.13.0.dev20261228`（`v2.13.0` 分支 build `20261228.2`，内部 `git_version=2d5543030497`）后，清理 `/tmp/torchinductor*` 并使用新缓存目录按 11 类 37 条步骤实测，**37 failed / 0 passed**，失败分类和报错与旧基线一致。
+2. **按“不手动绕过校验，能否从正常入口自然触发”判断，实际问题只有 2 个 P0，共涉及 8 条用例**：
+   - **P0-1：`_low_axis_ids` 轴分类错误（7 条）**：把 `FloorDiv`、`ModularIndexing`、`Max`/`Min`、幂运算等只含一个自由符号的复杂项误判为纯单位步长 `low` 轴。
+   - **P0-2：C++ wrapper 动态 Block 计算缺少代表值分支（1 条）**：生成的 C++ lambda 和调用只接收 `axis_numel`、`expected_grid`、`block_sub`，丢弃 `representative_numel`、`max_grid`，与 Python `resolve_grouped_runtime_block` 产生分歧。
+   - **P1：当前没有自然可达的独立实际问题。**
+   - **P2（防御性加固，25 条）**：类别 3（2）、类别 4（1）、类别 5（1）、类别 6（8）、类别 7（6）、类别 8（2）、类别 9（1）、类别 10（4）。这些用例需要直接构造零除数/零模数、手工拼接不等长内部数据、传入调用点不会传入的畸形 override，或篡改内部 dict/Plan。原先暂列 P1 的类别 3、4 也已按统一标准降为 P2。
+   - **Invalid（用例前提或断言本身不合理，4 条）**：类别 11（2 条）与类别 1 的 `sum_with_modular` / `sum_with_floordiv`（2 条）。**应先修改或删除用例，不能按字面改源码。**
+3. **两个 P0 均尚未修复**：最新包内 `_low_axis_ids` 仍按 `coefficient == 1 and len(symbols) == 1` 判 low，C++ wrapper 仍只生成三参调用。
 
 ---
 
@@ -22,7 +24,9 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 判断每条失败用例是否合理，综合三把尺子：
 1. **逻辑自洽性**：期望结果是否与数学定义、函数 docstring/注释及同套基线用例一致。
 2. **上游 PyTorch（GPU Inductor）对照**：同样语义在上游 `torch._inductor`（`simd.py`、`sizevars.py`、`symbol.py`）及 RTX 4090 GPU 上如何界定契约。
-3. **真实链路可达性与信任边界**：真实 `torch.compile` 链路能否产生该输入；是否绕过了上游入口校验、用 `object.__new__` / `evaluate=False` 或篡改中间产物直调私有函数。
+3. **正常入口自然可达性**：合法用户程序经正常 `torch.compile` 入口运行时，无需直接调用内部函数、传入不可能由上游生成的值、用 `object.__new__` / `evaluate=False` 绕过构造校验或篡改中间结构，能否走到该分支。
+
+“很少见但正常可达”仍属于实际问题，可以因影响小降低优先级；“需要人工绕过或篡改才能到达”属于防御性用例。两种情况的判断依据是触发路径，不能都用触发概率代替。
 
 ### 2.1 为什么“用例前提/断言不合理”的 4 条不能按字面改源码
 
@@ -49,7 +53,7 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 
 ### 2.2 “绕过前面入口校验 / 篡改中间产物直调内部函数”的合理性评判
 
-本次 37 条失败里，有 **25 条以上**属于上游入口已有校验（或真实链路根本不可能产出该输入），但用例用 `object.__new__`、`evaluate=False` 或手工拼装畸形中间 dict/Plan，绕过入口直调下划线私有方法或内部静态入口：
+本次 37 条失败里，P2 的 **25 条**全部属于上游入口已有校验（或真实链路根本不可能产出该输入），但用例用 `object.__new__`、`evaluate=False` 或手工拼装畸形中间 dict/Plan，绕过入口直调下划线私有方法或内部静态入口：
 
 - **明确绕过上游入口校验的实例**：
   - 类别 3（零除数）：`FloorDiv(x, 0)` 构造期自己就抛 `ZeroDivisionError`，用例用 `evaluate=False` 强行绕过；且 `NPUAxisAnalyzer.build_best_plan`（`axis_analysis.py:1486`）已有 `except _CannotAnalyze`。
@@ -60,7 +64,7 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
   - 类别 4（1 条）：仅 `split_tiling.py:114` 一处调用，`mapping` 与 `variables` 来自同一 `CoordinatePlan` 长度恒等。
 - **工程评判结论**：
   - 校验应放在**信任边界**，内部私有方法不以承受任意手工篡改的畸形 dict 为目标。
-  - 这类用例**作为“功能缺陷回归”是不合理的**，不能把它们与真实线上 bug 混排成 37 条失败，也不应阻塞合入；仅对 docstring 承诺或 1 行 `strict=True` 的低成本防线按 **P1/P2 内部不变量加固**处理。
+  - 这类用例**作为“功能缺陷回归”是不合理的**，不能把它们与自然可达的线上 bug 混排成实际待修问题，也不应阻塞合入；仅对 docstring 承诺或 `strict=True` 等低成本防线按 **P2 内部不变量加固**处理。
 
 ### 2.3 上游 GPU 对照实测证据
 
@@ -82,23 +86,23 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 
 ### 3.1 级别定义
 
-- **P0（必修功能/语义缺陷）**：真实 `torch.compile` 链路必现或高频触发，导致切分轴错误、Python/C++ 双实现分歧或功能错误。
-- **P1（建议修·边界契约/低成本防线）**：真实主链路极少直接触发，但调用边界存在异常穿透或 1 行 `strict=True` 即可消除隐蔽静默错算。
-- **P2（低优·内部防御性校验）**：真实链路不会产生该输入（上游门禁已拦截或仅手工篡改中间产物触发），仅用于补齐 docstring/防御性校验，不阻塞合入。
+- **P0（自然可达的功能/语义缺陷）**：正常入口无需绕过校验即可触发，并造成切分轴错误、Python/C++ 行为分歧或功能错误。即使触发场景较少，只要自然可达仍按实际缺陷处理。
+- **P1（自然可达但影响较小的实际问题）**：正常入口可触发，但影响范围或后果较小。本轮没有自然可达的独立问题，因此当前为 **0 项**。
+- **P2（内部防御性加固）**：正常入口不会产生该输入，必须直接调用内部函数、人工构造畸形值或篡改中间状态才能到达；仅用于补齐 docstring/防御性校验，不计入实际待修问题。
 - **Invalid（用例不合理）**：用例前提与动态 shape / 上游 GPU 语义冲突，或与同套基线用例自相矛盾，需先修改/删除用例。
 
-### 3.2 按定级排序的类别总表（P0 → P1 → P2 → Invalid，同级按影响条数倒排）
+### 3.2 按定级排序的类别总表（P0 → P2 → Invalid，同级按影响条数倒排）
 
 | 序号 | 定级 | 类别 | 条数 | 真实链路可达性 | 绕过入口校验？ | 问题概述 | 处理策略 |
 | ---: | --- | --- | ---: | --- | --- | --- | --- |
-| 1 | **P0** | 类别 1（R3，有效部分） | **7** | **必现**（`FloorDiv`/`ModularIndexing`/`Max`/`Min`） | 否（真实进入 `_low_axis_ids`） | `_low_axis_ids` 误判投影/极值/幂项为 low 轴 | **P0 必修**：改 `as_coefficients_dict(*axis_symbols)` 或显式限制 `term in axis_set` |
+| 1 | **P0** | 类别 1（R3，有效部分） | **7** | **自然可达**（`FloorDiv`/`ModularIndexing`/`Max`/`Min` 等） | 否（真实进入 `_low_axis_ids`） | `_low_axis_ids` 误判投影/极值/幂项为 low 轴 | **P0 必修**：遍历全部项，仅当 `coefficient == 1 and term.is_Symbol` 时判 low |
 | 2 | **P0** | 类别 2（R6） | **1** | **必现**（`triton_heuristics.py:3963` 真实写入） | 否（真实 plan 字段） | C++ wrapper 静默丢弃 `representative_numel`/`max_grid` | **P0 必修**：C++ lambda 补齐代表值分支或显式拒绝 |
-| 3 | **P1** | 类别 3（R4） | **2** | 零除数不可达；零模数极难出现 | 是（`evaluate=False` + 跳过 `build_best_plan`） | `_CannotAnalyze` 未在 `rewrite_address`/`_bind_address` 转 `CannotPlanAccess` | **P1 建议修**：调用边界补异常转换，用例改测边界而非私有异常 |
-| 4 | **P1** | 类别 4（R5） | **1** | 正常链路不可达（同源 `CoordinatePlan`） | 是（手工拼不等长坐标/root） | `bind_indirect_axes` 第 63 行 `zip` 缺 `strict=True` | **P1 建议修**：补 1 行 `strict=True` |
-| 5 | **P2** | 类别 6（R3） | **8** | 不可达（调用点不传 override） | 是（手工传 `"oops"`/`2.5`） | `build_execution` 未校验 `vector_blocks`/`program_blocks` | P2 补入口正整数/正符号校验；用例降权 |
-| 6 | **P2** | 类别 7（R6） | **6** | 不可达（plan 生成器恒产正值） | 是（`object.__new__` + 篡改 dict） | C++ wrapper 未校验 `grid_target`/`block_sub` > 0 | P2 补 codegen 正性断言与 Python 对齐 |
-| 7 | **P2** | 类别 10（R6） | **4** | 不可达（`symbolic_grouping` 产递增非负） | 是（篡改 dict 直调私有方法） | 非法 bucket 边界未拒绝且测错层级 | P2 前置到 `symbolic_grouping` 校验（含防 `bool`），补测正确层级 |
-| 8 | **P2** | 类别 8（R3） | **2** | 不可达（`build_best_plan` 已有 `(6,2)` 门禁） | 是（绕过门禁硬拼 7 轴 plan） | `build_roots` 超限负切片静默截断 | P2 入口补长度检查 + `zip(strict=True)` |
+| 3 | **P2** | 类别 6（R3） | **8** | 不可达（调用点不传 override） | 是（手工传 `"oops"`/`2.5`） | `build_execution` 未校验 `vector_blocks`/`program_blocks` | P2 补入口正整数/正符号校验；用例降权 |
+| 4 | **P2** | 类别 7（R6） | **6** | 不可达（plan 生成器恒产正值） | 是（`object.__new__` + 篡改 dict） | C++ wrapper 未校验 `grid_target`/`block_sub` > 0 | P2 补 codegen 正性断言与 Python 对齐 |
+| 5 | **P2** | 类别 10（R6） | **4** | 不可达（`symbolic_grouping` 产递增非负） | 是（篡改 dict 直调私有方法） | 非法 bucket 边界未拒绝且测错层级 | P2 前置到 `symbolic_grouping` 校验（含防 `bool`），补测正确层级 |
+| 6 | **P2** | 类别 3（R4） | **2** | 零除数不可达；零模数也需人工构造 | 是（`evaluate=False` + 跳过 `build_best_plan`） | `_CannotAnalyze` 未在 `rewrite_address`/`_bind_address` 转 `CannotPlanAccess` | P2 可按 docstring 契约补调用边界转换，用例改测边界而非私有异常 |
+| 7 | **P2** | 类别 8（R3） | **2** | 不可达（`build_best_plan` 已有 `(6,2)` 门禁） | 是（绕过门禁硬拼 7 轴 plan） | `build_roots` 超限负切片静默截断 | P2 入口补长度检查 + `zip(strict=True)` |
+| 8 | **P2** | 类别 4（R5） | **1** | 正常链路不可达（同源 `CoordinatePlan`） | 是（手工拼不等长坐标/root） | `bind_indirect_axes` 的 `roots = dict(zip(coordinates, variables))` 未严格配对 | P2 可补 `zip(..., strict=True)` |
 | 9 | **P2** | 类别 5（R6） | **1** | 不可达（`group_id_count` 恒正，Python 侧也需正数） | 是（`object.__new__` + 篡改 `None`） | `_generate_grouped_group_id` 对 `None` 抛 `TypeError` | P2 兼容 `None` 与 `_resolve_group_id` 对齐 |
 | 10 | **P2** | 类别 9（R3） | **1** | 不可达（FakeTensor 阶段已拦截负 shape） | 是（手工构造 `spatial=(-4,)`） | `build_roots` 未拒绝负 spatial extent | P2 仅拒绝 `extent < 0`，保留 `extent == 0` 合法 |
 | 11 | **Invalid** | 类别 1（R3，`sum_with_*`） | **2** | 表达式可达，但断言与 `low - high or low` 冲突 | 否 | 单轴 `x + x//2` / `x + mod` 断言 `()` 与基线规则互斥 | **先改用例**：改为双轴 `[x + x//2, y] -> ('s:1',)` |
@@ -106,11 +110,11 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 
 ---
 
-## 4. 全部 37 条失败用例逐条分析总表（按定级顺序：P0 → P1 → P2 → Invalid）
+## 4. 全部 37 条失败用例逐条分析总表（按定级顺序：P0 → P2 → Invalid）
 
 | # | 定级 | 所属类别 | 文件 | 原始用例名与参数 | 真实链路可达？ | 绕过入口校验？ | 上游 GPU 对照 | 用例合理性 | 结论与建议 |
 | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[floordiv2]` (`x//2`) | 必现（view/reshape） | 否 | `as_coefficients_dict(x)` 得 `None` | 合理 | 修 `_low_axis_ids` |
+| 1 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[floordiv2]` (`x//2`) | 自然可达（view/reshape） | 否 | `FloorDiv(x,2)` 属于复杂项，不具备单位步长轴符号语义 | 合理 | 修 `_low_axis_ids` |
 | 2 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[floordiv4]` (`x//4`) | 必现（view/reshape） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
 | 3 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[modular]` (`ModularIndexing(x,1,4)`) | 必现（transpose/view） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
 | 4 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[modular_div2]` (`ModularIndexing(x,2,8)`) | 必现（transpose/view） | 否 | 同上 | 合理 | 修 `_low_axis_ids` |
@@ -118,9 +122,9 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 | 6 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[min]` (`Min(x,1)`) | 可达（clamp/slice 索引） | 否 | 非纯 `x` 项，不判单位步长 | 合理 | 修 `_low_axis_ids` |
 | 7 | **P0** | 类别 1 | `test_r3_axis_classification.py` | `test_projected_or_nonlinear_term_must_not_be_low[pow]` (`x**2`) | 极少见（非线性索引） | 否 | 非线性，不判单位步长 | 合理 | 随类别 1 一并修复 |
 | 8 | **P0** | 类别 2 | `test_r6_grouped_autotune_nodes.py` | `test_cpp_wrapper_must_not_drop_representative_runtime_block_branch` | **必现**（grouped+cpp_wrapper） | 否（真实字段） | NPU 特性；遵循 Py/C++ 一致原则 | 合理 | **P0 必修**：补代表值分支或拒绝 |
-| 9 | **P1** | 类别 3 | `test_r4_invalid_value_guards.py` | `test_zero_divisor_failure_is_catchable_by_planning_contract` | **不可达**（构造期先抛 `ZeroDivisionError`） | 是（`evaluate=False`+跳入口） | 上游 `simplify` 原样保留，不抛 `ValueError` | 测错层级/人为构造 | 在 `rewrite_address`/`_bind_address` 转换异常并改测边界 |
-| 10 | **P1** | 类别 3 | `test_r4_invalid_value_guards.py` | `test_zero_modulus_failure_is_catchable_by_planning_contract` | 极难出现 | 是（跳过 `build_best_plan`） | 上游 `simplify` 原样保留，不抛 `ValueError` | 测错层级 | 同上，在调用边界转 `CannotPlanAccess` |
-| 11 | **P1** | 类别 4 | `test_r5_access_stride_nodes.py` | `test_bind_indirect_axes_must_not_silently_drop_unmatched_coordinate` | 正常链路不可达 | 是（手工不等长输入） | NPU 内部函数；应防 `zip` 静默截断 | 内部防御合理 | 补 `zip(..., strict=True)`（1 行） |
+| 9 | **P2** | 类别 3 | `test_r4_invalid_value_guards.py` | `test_zero_divisor_failure_is_catchable_by_planning_contract` | **不可达**（构造期先抛 `ZeroDivisionError`） | 是（`evaluate=False`+跳入口） | 上游 `simplify` 原样保留，不抛 `ValueError` | 内部防御用例 | P2 可补调用边界异常转换，不按自然功能缺陷计数 |
+| 10 | **P2** | 类别 3 | `test_r4_invalid_value_guards.py` | `test_zero_modulus_failure_is_catchable_by_planning_contract` | 正常链路不可达 | 是（跳过 `build_best_plan`） | 上游 `simplify` 原样保留，不抛 `ValueError` | 内部防御用例 | 同上，若补则转换为 `CannotPlanAccess` |
+| 11 | **P2** | 类别 4 | `test_r5_access_stride_nodes.py` | `test_bind_indirect_axes_must_not_silently_drop_unmatched_coordinate` | 正常链路不可达 | 是（手工不等长输入） | NPU 内部函数；应防 `zip` 静默截断 | 内部防御用例 | P2 可补 `zip(..., strict=True)` |
 | 12 | **P2** | 类别 6 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[zero]` (`0`) | 不可达（主链路不传 override） | 是（直调静态入口传畸形值） | 上游不会传 0 block | 过度防御 | P2 补正整数/正符号校验 |
 | 13 | **P2** | 类别 6 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[negative]` (`-4`) | 不可达 | 是 | 同上 | 过度防御 | 同上 |
 | 14 | **P2** | 类别 6 | `test_r3_axis_classification.py` | `test_build_execution_rejects_invalid_vector_block[float]` (`2.5`) | 不可达 | 是 | 同上 | 过度防御 | 同上 |
@@ -150,15 +154,65 @@ title: 动态 shape 符号用例（重构版）37 条失败审查、上游 GPU �
 
 ---
 
-## 5. 实测复现与补充材料
+## 5. 两个 P0 的修复评估
 
-- **环境**：`<target-device>`（A5、`pta_213` conda 环境、`torch 2.13.0+cpu`、`torch_npu 2.13.0+gitc716a65`、`triton 3.6.0`）。
+### 5.1 P0-1：`_low_axis_ids` 的 low 轴判定
+
+`_low_axis_ids` 内部的两个集合含义如下：
+
+- **low**：某个轴在索引表达式中以系数为 `1` 的纯轴符号出现，例如 `x`。
+- **high**：某个轴出现在非纯单位步长项中，例如 `2*x`、`x // 2`、`ModularIndexing(...)`、`Max(x, 1)`、`x**2`。
+- 最终规则是 `selected = low - high or low`。同一轴既以 `x` 出现、又以投影或非线性项出现时，`low - high` 会移除它；当所有 low 轴都被移除时，回退返回原 low 集合。
+
+当前实现先调用无约束的 `as_coefficients_dict()`，再把满足 `coefficient == 1 and len(symbols) == 1` 的项加入 low。`FloorDiv(x, 2)` 等复杂项本身恰好被拆成一个系数为 `1`、仅含一个自由符号的 term，于是被误判成 `x` 这样的纯轴符号。
+
+最小修复是在保留全部 term 的前提下判断该项本身是否为轴符号：
+
+```python
+if coefficient == 1 and term.is_Symbol:
+    low.add(axis)
+else:
+    high.add(axis)
+```
+
+仅把调用改成 `as_coefficients_dict(*axis_symbols)` 会丢掉复杂 term。单轴 `FloorDiv(x, 2)` 看似能因此返回 `()`，但双轴 `[x + x // 2, y]` 无法把 `x` 记入 high，仍会错误选中 `x`。`term.is_Symbol` 同时保住“7 个单轴有效用例返回 `()`”和 `low - high or low` 的回退契约。
+
+基于最新 wheel 做白盒验证的结果：
+
+- 7 个有效表达式在应用上述判定后均返回 `()`。
+- 基线 `[x, 2*x]` 仍返回 `('s:0',)`。
+- 双轴 `[x + x // 2, y]` 返回 `('s:1',)`，投影项正确把 `x` 标为 high。
+- 两个 Invalid 单轴 `x + x // 2` / `x + ModularIndexing(...)` 仍返回 `('s:0',)`，符合回退规则。
+
+这项修复改动集中、复杂度低，核心判断只有一行。
+
+### 5.2 P0-2：C++ wrapper 补齐动态 Block 分支
+
+Python 侧 `resolve_grouped_runtime_block` 接收 `axis_numel`、`expected_grid`、`block_sub`，并可选接收 `representative_numel`、`max_grid`。真实 grouped plan 构造会给规则写入这两个字段；C++ wrapper 当前生成的 lambda 和调用只保留前三项，导致同一 plan 在 Python 与 C++ 两条路径得到不同 Block。
+
+推荐修复是镜像 Python 的判定分支，把决定结果所需的 `representative_numel`、`max_grid` 一并传入生成的 C++ lambda，并补上对应的调用参数。若 C++ 路径暂时无法表达该分支，至少应在代码生成阶段显式拒绝，避免静默生成与 Python 不一致的代码。
+
+改动集中在 `_generate_grouped_selection` 的 lambda 签名/函数体与调用代码生成，并需要和 Python `resolve_grouped_runtime_block` 做逐分支一致性验证，属于范围局部的**中低复杂度**修复。最新 wheel 中该生成逻辑仍为三参调用，两个 P0 都尚未修复。
+
+## 6. 最新实测复现与材料范围
+
+- **设备与环境**：`NPU_A5`，`pta_213_case`，Python 3.11.15，`torch 2.13.0+cpu`、`triton 3.6.0`、`triton-ascend 3.6.0+dev20261219`。
+- **安装包**：通过 `torch-learn/scripts/tools/download_torch_npu_daily.py` 下载 `v2.13.0` 分支 build `20261228.2`，安装 `torch_npu 2.13.0.dev20261228`；wheel 为 `torch_npu-2.13.0.dev20261228-cp311-cp311-manylinux_2_28_x86_64.whl`，SHA-256 为 `5d88be1bbd9de5a1e030203c44b276e7660a14425c73b197b3a99e6f4176e85f`。包内 `git_version` 为 `2d5543030497003e4d5d44513958d538145cdf62`，安装后的 2765 个包文件与 wheel 逐字节一致。
+- **缓存处理**：清理前存在 `/tmp/torchinductor_root`；执行 `rm -rf /tmp/torchinductor*` 并确认相关目录为空后，使用全新的 `/tmp/torchinductor_dynamic_shape_recheck_v213_20261228` 运行测试。
 - **复现命令**：
+
   ```bash
-  conda activate pta_213
+  conda activate pta_213_case
+  rm -rf /tmp/torchinductor*
+  export TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_dynamic_shape_recheck_v213_20261228
   pytest -v --tb=line scripts/repro/dynamic_shape_symbolic_cases_review/test_repro_dynamic_shape_37.py
   ```
-- **实测结果**：`37 failed in 3.83s`（类别 4 补齐 `mapping.indexing` 后实测返回 `{i0: frozenset()}`，与原始日志完全一致）。
-- **同目录补充材料**：
-  - [原始失败分析与旧版 15 条基线记录](original-failure-analysis.md)
-  - 复现脚本目录：`scripts/repro/dynamic_shape_symbolic_cases_review/`（含 `test_repro_dynamic_shape_37.py` 与 `README.md`）
+
+- **实测结果**：**37 failed, 0 passed, 14 warnings in 5.98s**。失败分布与旧基线一致，两个 P0、25 条 P2 防御项和 4 条 Invalid 用例均已覆盖。
+
+本次归档的完整测试内容，是 [test_repro_dynamic_shape_37.py](../../../../scripts/repro/dynamic_shape_symbolic_cases_review/test_repro_dynamic_shape_37.py) 中的 **37 条失败复现集**。它忠实保留原始 37 条失败断言，属于内部函数与代码生成结果的单元级复现。原日志中的 `test_r1_*`～`test_r7_*` 原始测试文件及其余通过用例未在本机、仓库或 `NPU_A5` 工作区找到，因此本报告覆盖的是已归档的 37 条失败复现集。
+
+同目录补充材料：
+
+- [原始失败分析与旧版 15 条基线记录](original-failure-analysis.md)
+- 复现脚本与说明：`scripts/repro/dynamic_shape_symbolic_cases_review/`（含 `test_repro_dynamic_shape_37.py` 与 `README.md`）

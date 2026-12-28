@@ -183,9 +183,9 @@ title: 问题定位日志
   <span class="tl-badge">NPU / GPU</span>
 </div>
 
-### [动态 shape 符号用例（重构版）37 条失败审查与优先级](dynamic-shape/dynamic-shape-symbolic-cases-review/index.html)
+### [动态 shape 符号用例（重构版）37 条失败审查与自然可达性](dynamic-shape/dynamic-shape-symbolic-cases-review/index.html)
 
-先审用例合理性（逻辑自洽 + 上游 PyTorch GPU 对照），再按影响用例数倒排修复优先级，并记录 A5 `pta_213` 37/37 复现结果与[原始失败分析](dynamic-shape/dynamic-shape-symbolic-cases-review/original-failure-analysis.html)。
+按“正常入口能否自然触发”重新分级，结论为 2 个 P0、当前 P1 为 0、25 条 P2 防御项和 4 条 Invalid；同时记录 `NPU_A5` 上 `torch_npu 2.13.0.dev20261228` 清理 Triton 缓存后的 37 条失败复测结果与[原始失败分析](dynamic-shape/dynamic-shape-symbolic-cases-review/original-failure-analysis.html)。
 </article>
 
 <article class="tl-feature tl-card-accent-blue" markdown="1">

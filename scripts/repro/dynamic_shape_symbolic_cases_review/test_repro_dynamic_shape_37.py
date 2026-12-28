@@ -1,10 +1,18 @@
-"""Reproduction suite for the 11 failure categories (37 cases) in dynamic-shape symbolic tests.
+"""Full 37-failure reproduction suite for the dynamic-shape symbolic review.
 
 Target:
     torch_npu._inductor.codegen (refactored axis_analysis / split_tiling /
     access_facts / cpp_wrapper_npu)
 
-Run:
+Scope:
+    These 37 unit-level cases reproduce every recorded failure. They include
+    four invalid expectations called out by the review. The original
+    test_r1_* through test_r7_* files and their passing cases were unavailable,
+    so coverage is limited to this archived failure reproduction set.
+
+Run on NPU_A5 in the pta_213_case environment after clearing the cache:
+    rm -rf /tmp/torchinductor*
+    export TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_dynamic_shape_recheck_v213_20261228
     pytest -v --tb=line scripts/repro/dynamic_shape_symbolic_cases_review/test_repro_dynamic_shape_37.py
 """
 
