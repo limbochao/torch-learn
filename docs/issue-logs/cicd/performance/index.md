@@ -7,7 +7,7 @@ title: CICD 性能分析
 ## A5 设备 OP 与 Eager 对比
 
 - [Electra 训练、GraphSAGE 和 CM3 推理（2026-12-29）](a5-device-op-20261229.md)
-  按设备 Computing 比较原生 Dropout、原生索引的实测效果，分析 CM3 长序列 Softmax、额外 Slice 和异常长调用。
+  定位随机数生成、索引重算和动态归约的开销，验证保留 Triton 的优化方案与缓存布局。
 
 ## 其他模型与后端对照
 
