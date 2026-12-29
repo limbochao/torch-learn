@@ -31,6 +31,7 @@ run_op_diagnostic() (
     local variant=$1 entry=$2 mode=$3 model=$4
     local diagnostic="$probes/compiler_probe.py"
     case "$variant" in
+        degree|agg|both|combined|loss|direct|directloss|online) diagnostic="$probes/l20_probe.py" ;;
         dropout|lossgrad|index_select) diagnostic="$probes/diagnose.py" ;;
     esac
     local out="${RESULTS:?}/$variant"
@@ -63,6 +64,96 @@ run_op_diagnostic select_rows torchbench.py inference basic_gnn_sage
 将同一采样步内的内核时长求和，逐步对齐 `step_trace_time.csv` 中的 Computing。
 报告按 25 步取中位数。分析融合区间时，先在每步内合计相应内核的耗时，再跨步取中位数。
 原始基线请直接运行报告中的命令。
+
+## 从 L20 对照验证分解与 lowering
+
+`l20_ops.py` 按所提供的 L20 目录和 Kineto 字段格式读取 trace。
+参数指向包含三个模型子目录的 `L20_perf`。脚本会核对每个模型的 GPU 内核总数和总耗时与原 CSV 一致。
+
+```bash
+python3 "$probes/l20_ops.py" "$L20_PERF" > "$RESULTS/l20_ops.csv"
+```
+
+`l20_probe.py` 通过上面的 `run_op_diagnostic` 启动，仅用于指定版本、模型及形状。
+每组都使用原始输入，先读取整网的 `output_code.py` 确认路径，再比较设备 OP。
+
+| 编号 | PERF_TEST_CHANGE | 需要确认的变化 |
+| --- | --- | --- |
+| E3 | `loss` | `LOSS_PROBE` 中四个损失算子，反向归约读取 `tangents_2` |
+| G4 | `degree` | 只对一维入度走 `scatter_add` lowering |
+| G5 | `agg` | 只对二维特征走 `scatter_add` lowering，取行和原子加融合 |
+| G6 | `both` | 同时匹配两种形状，三次入度原子加在同一个内核里 |
+| G7 | `combined` | G6 加上节点结果复用，检查 `INDEX_SOURCE` |
+| C2 | `online` | 动态 Softmax 匹配和 lowering 都命中，逐个检查 `online_softmax_reduce` 与循环次数 |
+| E4 | `direct` | 备选 SDPA，检查 `SDPA_PROBE 12` 及前向、反向各 12 个融合算子 |
+| E5 | `directloss` | 备选 SDPA 和 E3 同时生效 |
+
+```bash
+run_op_diagnostic loss huggingface.py training ElectraForCausalLM
+for v in degree agg both combined; do
+    run_op_diagnostic "$v" torchbench.py inference basic_gnn_sage
+done
+run_op_diagnostic online torchbench.py inference cm3leon_generate
+run_op_diagnostic direct huggingface.py training ElectraForCausalLM
+run_op_diagnostic directloss huggingface.py training ElectraForCausalLM
+```
+
+`a5_op_groups.py` 读取 runner 的单模型 profile 目录，按 `task_time.csv` 补齐内核名后核对 Computing。
+参数目录应包含 eager 和 compile 两侧各一份采样记录。脚本依赖本文所列的内核顺序和名字。
+`attention_total`、`loss_path`、`edge_path` 是合计区间，已经包含对应的子项。
+
+```bash
+python3 "$probes/a5_op_groups.py" "$RESULTS/combined/profile/basic_gnn_sage" > "$RESULTS/combined/groups.csv"
+python3 "$probes/a5_op_groups.py" "$RESULTS/online/profile/cm3leon_generate" --cm3-layers > "$RESULTS/online/layers.csv"
+```
+
+`--cm3-layers` 逐层汇总同一位置 25 次设备耗时的中位数，排除最初的静态部分。
+每层的 `sum_position_medians_ms` 与 `eager_position_ms` 对应后续 64 个长度，`final_call_us` 是最后一次编译态内核耗时。
+逐层按 `output_code.py` 中真实调用的顺序关联内核全名，检查内核体中的归约方法、循环数和选定分块。
+
+### 输出对比与动态 Softmax 小形状实验
+
+下面的检查与整网性能实验各自独立。沿用同一套 runner、依赖、单卡设置和缓存隔离方式。
+
+```bash
+run_op_check() (
+    local output="$RESULTS/$1" script="$probes/$2"
+    shift 2
+    mkdir "$output"
+    cd "$output"
+    export PYTHONPATH="${RUNNER:?}:${BENCHMARK:?}:${PYTHONPATH:-}"
+    export TORCHINDUCTOR_NPU_BACKEND=default TORCH_COMPILE_DEBUG=1
+    export TORCHINDUCTOR_COMPILE_THREADS=6 TORCHNPU_PRECOMPILE_THREADS=3
+    export TORCHINDUCTOR_CACHE_DIR="$PWD/inductor" TRITON_CACHE_DIR="$PWD/triton"
+    unset NPU_INDUCTOR_FALLBACK_LIST
+    local mspti="${ASCEND_HOME_PATH:?}/tools/mspti/lib64/libmspti.so"
+    env INDUCTOR_ASCEND_AGGRESSIVE_AUTOTUNE=1 LD_PRELOAD="$mspti${LD_PRELOAD:+:$LD_PRELOAD}" \
+        python "$script" "$@" 2>&1 | tee check.log
+)
+
+run_op_check g5_check check_gnn.py agg
+run_op_check g6_check check_gnn.py both
+run_op_check g7_check check_gnn.py combined
+run_op_check loss_check check_loss.py
+run_op_check online_check check_online.py
+run_op_check online_hint check_online.py 385
+run_op_check sdpa_check check_sdpa.py
+code=$(find "$RESULTS/online" -path '*/cm3leon_generate__6_inference*/output_code.py' -print -quit)
+test -n "$code"
+run_op_check replay_cm3 replay_cm3.py "$code"
+```
+
+- `check_gnn.py` 用 runner 的 10 倍输入补丁，在固定模型权重下比较三组图输入。
+- `check_loss.py` 使用与整网同尺寸的词表以及两种 logits 梯度，检查损失、logits 和输入、偏置的梯度。
+- `check_online.py` 复用下方子图采样方法，同一动态输入分别测两种归约，输出 `comparison.csv`。
+  默认首次输入长度是 25。参数 385 只改变预热时第一次编译的输入，之后按相同顺序测试六个长度。
+  在各自的缓存目录中检查 `*.best_config`，通过 `triton_cache_hash` 对应的内核 JSON 核对名字。
+  `R0_BLOCK` 或 `R0_1BLOCK_SUB` 表示一次处理的列数。整网使用的临时缓存应在进程退出前读取。
+- `check_sdpa.py` 检查关闭 Dropout 时的输出和梯度，并用均匀注意力和特殊 V 检查丢弃率与反向掩码。
+  统计量写入 `precision.csv`。它不检验整网训练收敛或固定种子下的跨实现掩码一致性。
+- `replay_cm3.py` 会执行指定文件中的 Triton 函数，只能传入本次实验自己生成且已检查过的 `output_code.py`。
+  脚本要求第 18 层生成的内核名以 `unsqueeze_58` 结尾。按顺序连续执行 64 次，每个长度使用独立输入。
+  通过所有设备内核的时长之和核对 Computing 总量，再按每 64 次一组计算中位数。
 
 ## CM3 动态归约和缓存拼接
 
