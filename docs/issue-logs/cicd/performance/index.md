@@ -4,6 +4,13 @@ title: CICD 性能分析
 
 # CICD 性能分析
 
+## A5 设备 OP 与 Eager 对比
+
+- [Electra 训练、GraphSAGE 和 CM3 推理（2026-12-29）](a5-device-op-20261229.md)
+  按设备 Computing 比较原生 Dropout、原生索引的实测效果，分析 CM3 长序列 Softmax、额外 Slice 和异常长调用。
+
+## 其他模型与后端对照
+
 提升比采用 `(Eager 单步耗时 - Inductor 单步耗时) / Eager 单步耗时`。
 优化目标为 NPU 的编译提升比持平或超过 GPU。
 逐项比较同一语义计算的局部提升比，不用 NPU/GPU Inductor 绝对耗时差给问题排序，
