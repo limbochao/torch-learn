@@ -1,4 +1,8 @@
-"""MobileViT-S K13. Run directly on NPU or set TRITON_INTERPRET=1 for CPU."""
+"""MobileViT-S K13. Run directly on NPU or set TRITON_INTERPRET=1 for CPU.
+
+The default uses the model's 40 x 64 tile with multibuffering.
+Use --case mask for the separate 8 x 144 mask failure with multibuffering disabled.
+"""
 
 import argparse
 import json
@@ -99,6 +103,7 @@ RESIDUALS = 0
 NORMALIZE = True
 OUT = 5
 CONFIG = ((1, 2, 40), (1, 2, 40, 64), True)
+MASK_CONFIG = ((1, 2, 40), (1, 2, 8, 144), False)
 ALIGNED = (0, 1, 2, 3, 4, 5)
 SIGNATURE = {'in_ptr0': '*fp32', 'in_ptr1': '*fp32', 'in_ptr2': '*fp32', 'in_ptr3': '*fp32', 'in_ptr4': '*fp32', 'out_ptr0': '*fp32', 'ks0': 'i64', 'ks1': 'i64', 'ks2': 'i64', 'v0_numel': 'i32', 't1_numel': 'i32', 'z2_numel': 'i32', 'y3_numel': 'i32', 'x4_numel': 'i32', 'V0BLOCK': 'i32', 'T1BLOCK': 'i32', 'Y3BLOCK': 'i32'}
 
@@ -209,11 +214,13 @@ def check(snapshot=None, configs=None, repeat=1):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=("model", "mask"), default="model")
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     torch.set_num_threads(2)
     if not INTERPRET:
         torch.npu.set_device(0)
-    check(args.snapshot, repeat=args.repeat)
+    config = CONFIG if args.case == "model" else MASK_CONFIG
+    check(args.snapshot, configs=[(args.case, config)], repeat=args.repeat)
