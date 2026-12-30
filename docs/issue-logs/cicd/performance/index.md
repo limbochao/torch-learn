@@ -6,6 +6,8 @@ title: CICD 性能分析
 
 ## A5 设备 OP 与 Eager 对比
 
+- [master 单项验证与 fallback 历史（2026-12-30）](a5-master-op-20261230.md)
+  核对特征和入度融合、损失反向、独立 LogSoftmax 及动态 Softmax 的放开范围。
 - [从 L20 生成代码到 A5 的整网实测（2026-12-29）](a5-l20-op-20261229.md)
   取行与原子累加融合、词表损失分解、动态 Softmax 归约及 SDPA 备选路径。
 - [Electra 训练、GraphSAGE 和 CM3 推理（2026-12-29）](a5-device-op-20261229.md)
