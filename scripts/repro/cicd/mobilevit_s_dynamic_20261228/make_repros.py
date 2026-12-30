@@ -1,10 +1,11 @@
-"""生成 9 个独立的 MobileViT-S Triton 复现脚本，每个脚本仅依赖 PyTorch 和 Triton Ascend 环境。
+"""生成 9 个独立的 MobileViT-S Triton 复现脚本，设备端使用 torch、torch_npu 和 Triton Ascend。
 
 python make_repros.py --output-dir /tmp/mobilevit_repros
 python /tmp/mobilevit_repros/k35.py
 TRITON_INTERPRET=1 python /tmp/mobilevit_repros/k35.py
 
-默认选用 12 月 28 日的分块，加 --date 20261230 使用更新后整模实测的分块。
+每个脚本固定一个在 triton_ascend 3.6.0+dev20261229 上实测超差的配置。
+前五个 kernel 在本次整模中超差，其余四个在单独指定分块时超差。
 块内 z 维固定为 2，tile 依次记录 V0、T1、Y3、X4。设备运行使用逻辑卡 0。
 """
 
@@ -14,27 +15,18 @@ from textwrap import indent
 
 # K 编号、通道数、下采样倍数、残差项数、启动块、子块、multibuffer。
 CASES = [
+    # 整模实际选中的失败配置。
     (13, 144, 8, 0, (1, 2, 40), (1, 2, 40, 64), True),
-    (17, 144, 8, 1, (1, 2, 40), (1, 2, 40, 64), True),
-    (19, 144, 8, 2, (1, 2, 40), (1, 1, 40, 64), False),
-    (31, 192, 16, 0, (2, 2, 5), (1, 2, 5, 64), False),
-    (35, 192, 16, 1, (2, 2, 5), (1, 2, 5, 192), True),
+    (31, 192, 16, 0, (2, 2, 5), (1, 2, 5, 192), True),
+    (35, 192, 16, 1, (2, 2, 5), (1, 2, 5, 192), False),
+    (54, 240, 32, 1, (1, 2, 3), (1, 2, 3, 128), False),
+    (56, 240, 32, 2, (1, 2, 3), (1, 2, 3, 64), False),
+    # 仅在单独回放中触发的失败配置。
+    (17, 144, 8, 1, (1, 2, 40), (1, 2, 8, 144), False),
+    (19, 144, 8, 2, (1, 2, 40), (1, 2, 8, 144), False),
     (37, 192, 16, 2, (2, 2, 5), (1, 2, 5, 192), False),
-    (50, 240, 32, 0, (1, 2, 3), (1, 2, 3, 128), True),
-    (54, 240, 32, 1, (1, 2, 3), (1, 2, 3, 240), False),
-    (56, 240, 32, 2, (1, 2, 3), (1, 2, 3, 240), False),
+    (50, 240, 32, 0, (1, 2, 3), (1, 2, 3, 128), False),
 ]
-
-# 12 月 30 日重新调优后发生变化的分块和多缓冲选项。
-CHANGED_1230 = {
-    19: ((2, 1, 40), (1, 1, 40, 64), False),
-    31: ((2, 2, 5), (1, 2, 5, 192), True),
-    35: ((2, 2, 5), (1, 2, 5, 192), False),
-    37: ((2, 2, 5), (2, 2, 5, 64), False),
-    50: ((1, 2, 3), (1, 1, 3, 240), True),
-    54: ((1, 2, 3), (1, 2, 3, 128), False),
-    56: ((1, 2, 3), (1, 2, 3, 64), False),
-}
 
 HEADER = """import argparse
 import json
@@ -203,7 +195,10 @@ def compute(host, blocks, tile, mb):
     args = (*SIZES, *blocks)
     if INTERPRET:
         import numpy as np
-        from triton.runtime.interpreter import TensorHandle
+        from triton.runtime.interpreter import InterpretedFunction, TensorHandle
+
+        if not isinstance(kernel, InterpretedFunction):
+            raise RuntimeError("TRITON_INTERPRET=1 must be set before importing Triton")
 
         # Small Python integers would otherwise be inferred as i32 for the three i64 symbols.
         sizes = [tl.tensor(TensorHandle(np.array([s], dtype=np.int64), tl.int64), tl.int64) for s in args[:3]]
@@ -230,51 +225,38 @@ def compute(host, blocks, tile, mb):
     return out.cpu()
 
 
-def cases():
-    yield "selected", SELECTED
-    blocks, (v, t, y, x), mb = SELECTED
-    if mb:
-        yield "mb_off", (blocks, (v, t, y, x), False)
-    if t != 1:
-        yield "t1", (blocks, (v, 1, y, x), mb)
-    if CHANNELS == 144:
-        yield "mask", ((1, 2, 40), (1, 2, 8, 144), False)
-
-
 def check(snapshot=None, configs=None, repeat=1):
     if snapshot:
-        before, after = torch.load(snapshot, weights_only=True, map_location="cpu")
+        before, _ = torch.load(snapshot, weights_only=True, map_location="cpu")
         assert tuple(before[OUT + 1 :]) == SIZES
         host = before[:OUT]
     else:
         host = make_inputs()
     ref = eager(host)
 
-    def errors(x):
-        bad = ~torch.isclose(x, ref, atol=1e-3, rtol=1e-3)
-        return int(bad.sum()), float((x - ref).abs().max())
-
-    for label, (blocks, tile, mb) in configs if configs is not None else cases():
+    if configs is None:
+        configs = [("repro", CONFIG)]
+    for label, (blocks, tile, mb) in configs:
         for run in range(repeat):
             got = compute(host, blocks, tile, mb)
-            bad, peak = errors(got)
+            bad = int((~torch.isclose(got, ref, atol=1e-3, rtol=1e-3)).sum())
+            peak = float((got - ref).abs().max())
             row = dict(
                 k=INDEX,
                 case=label,
-                mode="cpu" if INTERPRET else "npu",
+                mode="interpreter" if INTERPRET else "npu",
                 run=run,
                 blocks=blocks,
                 tile=tile,
-                mb=mb,
+                npu_multibuffer=mb,
                 bad=bad,
                 total=ref.numel(),
                 max_abs=peak,
                 input=Path(snapshot).name if snapshot else "random",
             )
-            if snapshot:
-                row["captured_bad"] = errors(after[OUT])[0]
-                row["diff_captured"] = float((got - after[OUT]).abs().max())
             print(json.dumps(row), flush=True)
+            if INTERPRET:
+                torch.testing.assert_close(got, ref, rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":
@@ -317,9 +299,7 @@ def computation(channels, stride, residuals):
     return indent(f"{load}\n{body}{store}\n", " " * 20)
 
 
-def render(index, channels, stride, residuals, blocks, tile, mb, *, date):
-    if date == "20261230" and index in CHANGED_1230:
-        blocks, tile, mb = CHANGED_1230[index]
+def render(index, channels, stride, residuals, blocks, tile, mb):
     suffix = "add_addmm_clone_" if residuals else "clone_native_lay"
     name = f"triton_poi_fused__unsafe_view_{suffix}_{index}"
     out = 7 if residuals == 1 else 5
@@ -338,7 +318,7 @@ SPATIAL = {(256 // stride // 2) ** 2}
 RESIDUALS = {residuals}
 NORMALIZE = {residuals < 2}
 OUT = {out}
-SELECTED = {(blocks, tile, mb)}
+CONFIG = {(blocks, tile, mb)}
 ALIGNED = {aligned}
 SIGNATURE = {sig}
 """
@@ -349,7 +329,6 @@ SIGNATURE = {sig}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--date", choices=("20261228", "20261230"), default="20261228")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     outputs = {args.output_dir / f"k{case[0]}.py": case for case in CASES}
@@ -358,7 +337,7 @@ def main():
             parser.error(f"{path} 已存在，请选择新的输出目录")
     for path, case in outputs.items():
         with path.open("x", encoding="utf-8") as handle:
-            handle.write(render(*case, date=args.date))
+            handle.write(render(*case))
         print(path)
 
 
