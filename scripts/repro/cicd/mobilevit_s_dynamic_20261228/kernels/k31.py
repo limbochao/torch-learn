@@ -1,34 +1,6 @@
-"""生成 9 个独立的 MobileViT-S Triton 复现脚本，设备端使用 torch、torch_npu 和 Triton Ascend。
-
-python make_repros.py --output-dir /tmp/mobilevit_repros
-python /tmp/mobilevit_repros/k35.py
-TRITON_INTERPRET=1 python /tmp/mobilevit_repros/k35.py
-
-每个脚本固定一个在 triton_ascend 3.6.0+dev20261229 上实测超差的配置。
-前五个 kernel 在本次整模中超差，其余四个在单独指定分块时超差。
-块内 z 维固定为 2，tile 依次记录 V0、T1、Y3、X4。设备运行使用逻辑卡 0。
-"""
+"""MobileViT-S K31. Run directly on NPU or set TRITON_INTERPRET=1 for CPU."""
 
 import argparse
-from pathlib import Path
-from textwrap import indent
-
-# K 编号、通道数、下采样倍数、残差项数、启动块、子块、multibuffer。
-CASES = [
-    # 整模实际选中的失败配置。
-    (13, 144, 8, 0, (1, 2, 40), (1, 2, 40, 64), True),
-    (31, 192, 16, 0, (2, 2, 5), (1, 2, 5, 192), True),
-    (35, 192, 16, 1, (2, 2, 5), (1, 2, 5, 192), False),
-    (54, 240, 32, 1, (1, 2, 3), (1, 2, 3, 128), False),
-    (56, 240, 32, 2, (1, 2, 3), (1, 2, 3, 64), False),
-    # 仅在单独回放中触发的失败配置。
-    (17, 144, 8, 1, (1, 2, 40), (1, 2, 8, 144), False),
-    (19, 144, 8, 2, (1, 2, 40), (1, 2, 8, 144), False),
-    (37, 192, 16, 2, (2, 2, 5), (1, 2, 5, 192), False),
-    (50, 240, 32, 0, (1, 2, 3), (1, 2, 3, 128), False),
-]
-
-HEADER = """import argparse
 import json
 import os
 from pathlib import Path
@@ -48,9 +20,8 @@ else:
     from triton.compiler import ASTSource
 
 
-"""
-
-LOOPS = """
+@triton.jit
+def triton_poi_fused__unsafe_view_clone_native_lay_31(in_ptr0, in_ptr1, in_ptr2, in_ptr3, in_ptr4, out_ptr0, ks0, ks1, ks2, v0_numel, t1_numel, z2_numel, y3_numel, x4_numel, V0BLOCK, T1BLOCK, Y3BLOCK, V0BLOCK_SUB: tl.constexpr, T1BLOCK_SUB: tl.constexpr, Y3BLOCK_SUB: tl.constexpr, X4BLOCK_SUB: tl.constexpr):
     vnumel = v0_numel
     t1_numel = 2
     tnumel = t1_numel
@@ -103,56 +74,34 @@ LOOPS = """
                     z2_index_1d = zoffset + base_z2
                     z2 = z2_index_1d[None, None, :, None, None]
                     zindex = z2
-"""
+                    tmp0 = tl.load(in_ptr0 + (z2 + 2 * (y3 % libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) + 2 * t1 * libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32) + 4 * libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32) * (((y3 + ks0 * x4 + 192 * ks0 * v0) // libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) % (192 * ks2 * libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)))), t1_mask & v0_mask & x4_mask & y3_mask)
+                    tmp1 = tl.load(in_ptr1 + (y3 + ks0 * z2 + 2 * ks0 * t1 + 4 * ks0 * v0), t1_mask & v0_mask & y3_mask)
+                    tmp3 = tl.load(in_ptr2 + (y3 + ks0 * z2 + 2 * ks0 * t1 + 4 * ks0 * v0), t1_mask & v0_mask & y3_mask)
+                    tmp11 = tl.load(in_ptr3 + x4, x4_mask)
+                    tmp13 = tl.load(in_ptr4 + x4, x4_mask)
+                    tmp2 = tmp0 - tmp1
+                    tmp4 = (48 * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int64)) * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int64))).to(tl.float32)
+                    tmp5 = tmp4.to(tl.float32)
+                    tmp6 = tmp3 / tmp5
+                    tmp7 = tl.full([1, 1, 1, 1, 1], 1e-05, tl.float32)
+                    tmp8 = tmp6 + tmp7
+                    tmp9 = libdevice.rsqrt(tmp8)
+                    tmp10 = tmp2 * tmp9
+                    tmp12 = tmp10 * tmp11
+                    tmp14 = tmp12 + tmp13
+                    tl.store(out_ptr0 + (x4 + 48 * y3 * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) + 48 * ks0 * z2 * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) + 96 * ks0 * t1 * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) + 192 * ks0 * v0 * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32)) * triton_helpers.div_floor_integer(1 + triton_helpers.div_floor_integer(-1 + ks1, 16), libdevice.ceil((1 + triton_helpers.div_floor_integer(-1 + ks1, 16)) / 2).to(tl.int32))), tmp14, t1_mask & v0_mask & x4_mask & y3_mask)
 
-# 三段计算分别对应 patch 归一化、一次残差后归一化、两次残差。
-BODIES = (
-    """tmp1 = tl.load(in_ptr1 + ({stats}), {rows})
-tmp3 = tl.load(in_ptr2 + ({stats}), {rows})
-tmp11 = tl.load(in_ptr3 + x4, x4_mask)
-tmp13 = tl.load(in_ptr4 + x4, x4_mask)
-tmp2 = tmp0 - tmp1
-tmp4 = ({size}).to(tl.float32)
-tmp5 = tmp4.to(tl.float32)
-tmp6 = tmp3 / tmp5
-tmp7 = tl.full([1, 1, 1, 1, 1], 1e-05, tl.float32)
-tmp8 = tmp6 + tmp7
-tmp9 = libdevice.rsqrt(tmp8)
-tmp10 = tmp2 * tmp9
-tmp12 = tmp10 * tmp11
-tmp14 = tmp12 + tmp13
-""",
-    """tmp1 = tl.load(in_ptr1 + x4, x4_mask)
-tmp2 = tl.load(in_ptr2 + ({residual}), {mask})
-tmp5 = tl.load(in_ptr3 + ({stats}), {rows})
-tmp7 = tl.load(in_ptr4 + ({stats}), {rows})
-tmp15 = tl.load(in_ptr5 + x4, x4_mask)
-tmp17 = tl.load(in_ptr6 + x4, x4_mask)
-tmp3 = tmp1 + tmp2
-tmp4 = tmp0 + tmp3
-tmp6 = tmp4 - tmp5
-tmp8 = ({size}).to(tl.float32)
-tmp9 = tmp8.to(tl.float32)
-tmp10 = tmp7 / tmp9
-tmp11 = tl.full([1, 1, 1, 1, 1], 1e-05, tl.float32)
-tmp12 = tmp10 + tmp11
-tmp13 = libdevice.rsqrt(tmp12)
-tmp14 = tmp6 * tmp13
-tmp16 = tmp14 * tmp15
-tmp18 = tmp16 + tmp17
-""",
-    """tmp1 = tl.load(in_ptr1 + x4, x4_mask)
-tmp2 = tl.load(in_ptr2 + ({residual}), {mask})
-tmp5 = tl.load(in_ptr3 + x4, x4_mask)
-tmp6 = tl.load(in_ptr4 + ({residual}), {mask})
-tmp3 = tmp1 + tmp2
-tmp4 = tmp0 + tmp3
-tmp7 = tmp5 + tmp6
-tmp8 = tmp4 + tmp7
-""",
-)
+kernel = triton_poi_fused__unsafe_view_clone_native_lay_31
+INDEX = 31
+CHANNELS = 192
+SPATIAL = 64
+RESIDUALS = 0
+NORMALIZE = True
+OUT = 5
+CONFIG = ((2, 2, 5), (1, 2, 5, 192), True)
+ALIGNED = (0, 1, 2, 3, 4, 5, 13)
+SIGNATURE = {'in_ptr0': '*fp32', 'in_ptr1': '*fp32', 'in_ptr2': '*fp32', 'in_ptr3': '*fp32', 'in_ptr4': '*fp32', 'out_ptr0': '*fp32', 'ks0': 'i64', 'ks1': 'i64', 'ks2': 'i64', 'v0_numel': 'i32', 't1_numel': 'i32', 'z2_numel': 'i32', 'y3_numel': 'i32', 'x4_numel': 'i32', 'V0BLOCK': 'i32', 'T1BLOCK': 'i32', 'Y3BLOCK': 'i32'}
 
-DRIVER = """
 SIZES = (SPATIAL, 256, 8, 8, 2, 2, SPATIAL, CHANNELS)
 
 
@@ -268,78 +217,3 @@ if __name__ == "__main__":
     if not INTERPRET:
         torch.npu.set_device(0)
     check(args.snapshot, repeat=args.repeat)
-"""
-
-
-def computation(channels, stride, residuals):
-    # 保留动态索引、整除顺序和 i32 / i64 转换。重复的子表达式在生成脚本时展开。
-    side = f"1 + triton_helpers.div_floor_integer(-1 + ks1, {stride})"
-    half = f"libdevice.ceil(({side}) / 2)"
-    width = f"{half}.to(tl.int32)"
-    ratio = f"triton_helpers.div_floor_integer({side}, {width})"
-    ratio64 = f"triton_helpers.div_floor_integer({side}, {half}.to(tl.int64))"
-    c = channels
-    mask = "t1_mask & v0_mask & x4_mask & y3_mask"
-    patch = (
-        f"z2 + 2 * (y3 % {width}) + 2 * t1 * {width} + 4 * {width} * "
-        f"(((y3 + ks0 * x4 + {c} * ks0 * v0) // {width}) % ({c} * ks2 * {width}))"
-    )
-    body = BODIES[residuals].format(
-        stats="y3 + ks0 * z2 + 2 * ks0 * t1 + 4 * ks0 * v0",
-        rows="t1_mask & v0_mask & y3_mask",
-        mask=mask,
-        residual=f"x4 + {c} * y3 + {c} * ks0 * z2 + {c * 2} * ks0 * t1 + {c * 4} * ks0 * v0",
-        size=f"{c // 4} * {ratio64} * {ratio64}",
-    )
-    terms = (f"{c // 4} * y3", f"{c // 4} * ks0 * z2", f"{c // 2} * ks0 * t1", f"{c} * ks0 * v0")
-    output = "x4 + " + " + ".join(f"{term} * {ratio} * {ratio}" for term in terms)
-    value = ("tmp14", "tmp18", "tmp8")[residuals]
-    load = f"tmp0 = tl.load(in_ptr0 + ({patch}), {mask})"
-    store = f"tl.store(out_ptr0 + ({output}), {value}, {mask})"
-    return indent(f"{load}\n{body}{store}\n", " " * 20)
-
-
-def render(index, channels, stride, residuals, blocks, tile, mb):
-    suffix = "add_addmm_clone_" if residuals else "clone_native_lay"
-    name = f"triton_poi_fused__unsafe_view_{suffix}_{index}"
-    out = 7 if residuals == 1 else 5
-    args = [f"in_ptr{i}" for i in range(out)] + ["out_ptr0", "ks0", "ks1", "ks2"]
-    args.extend(["v0_numel", "t1_numel", "z2_numel", "y3_numel", "x4_numel", "V0BLOCK", "T1BLOCK", "Y3BLOCK"])
-    sig = dict(zip(args, ["*fp32"] * (out + 1) + ["i64"] * 3 + ["i32"] * 8, strict=True))
-    args.extend(f"{key}BLOCK_SUB: tl.constexpr" for key in ("V0", "T1", "Y3", "X4"))
-    signature = f"@triton.jit\ndef {name}({', '.join(args)}):"
-    # 192 通道的三个 kernel 额外标注了 x4_numel 的对齐。
-    aligned = tuple(range(out + 1)) + ((out + 8,) if channels == 192 else ())
-    metadata = f"""
-kernel = {name}
-INDEX = {index}
-CHANNELS = {channels}
-SPATIAL = {(256 // stride // 2) ** 2}
-RESIDUALS = {residuals}
-NORMALIZE = {residuals < 2}
-OUT = {out}
-CONFIG = {(blocks, tile, mb)}
-ALIGNED = {aligned}
-SIGNATURE = {sig}
-"""
-    title = f'"""MobileViT-S K{index}. Run directly on NPU or set TRITON_INTERPRET=1 for CPU."""\n\n'
-    return title + HEADER + signature + LOOPS + computation(channels, stride, residuals) + metadata + DRIVER
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    outputs = {args.output_dir / f"k{case[0]}.py": case for case in CASES}
-    for path in outputs:
-        if path.exists():
-            parser.error(f"{path} 已存在，请选择新的输出目录")
-    for path, case in outputs.items():
-        with path.open("x", encoding="utf-8") as handle:
-            handle.write(render(*case))
-        print(path)
-
-
-if __name__ == "__main__":
-    main()

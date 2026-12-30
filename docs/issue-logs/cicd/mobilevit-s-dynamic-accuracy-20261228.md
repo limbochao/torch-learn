@@ -31,21 +31,22 @@ K17、K19、K37、K50 在本次整模选块下通过，单独指定下表中的�
 
 ## 9 个 kernel 的独立复现结果
 
+点击表中的 kernel 编号可直接打开对应的独立脚本。
 下表的设备结果来自实际输入快照，按 `torch.isclose(输出, eager参考, rtol=0.001, atol=0.001)` 统计。
 子块依次表示样本、2 × 2 小块内的行和列、空间位置、通道。第二维对应 `T1BLOCK_SUB`。
 最后一列是同一份输入在解释器中的最大绝对误差。
 
 | Kernel | 配置来源 | 子块 | multibuffer | A5 超差数 | A5 最大绝对误差 | 解释器 |
 | --- | --- | --- | --- | ---: | ---: | ---: |
-| K13 | 整模 | 1 × 2 × 2 × 40 × 64 | 开 | 1,143,022 / 1,179,648 | 0.907726 | 0 |
-| K31 | 整模 | 1 × 2 × 2 × 5 × 192 | 开 | 172,384 / 393,216 | 0.584668 | 0 |
-| K35 | 整模 | 1 × 2 × 2 × 5 × 192 | 关 | 183,615 / 393,216 | 1.261139 | 0 |
-| K54 | 整模 | 1 × 2 × 2 × 3 × 128 | 关 | 38,112 / 122,880 | 1.156707 | 0 |
-| K56 | 整模 | 1 × 2 × 2 × 3 × 64 | 关 | 38,399 / 122,880 | 403.4002 | 0 |
-| K17 | 候选 | 1 × 2 × 2 × 8 × 144 | 关 | 523,278 / 1,179,648 | 1.534657 | 0 |
-| K19 | 候选 | 1 × 2 × 2 × 8 × 144 | 关 | 524,268 / 1,179,648 | 173.3690 | 0 |
-| K37 | 候选 | 1 × 2 × 2 × 5 × 192 | 关 | 184,317 / 393,216 | 173.0390 | 0 |
-| K50 | 候选 | 1 × 2 × 2 × 3 × 128 | 关 | 35,264 / 122,880 | 0.464689 | 0 |
+| [K13][k13] | 整模 | 1 × 2 × 2 × 40 × 64 | 开 | 1,143,022 / 1,179,648 | 0.907726 | 0 |
+| [K31][k31] | 整模 | 1 × 2 × 2 × 5 × 192 | 开 | 172,384 / 393,216 | 0.584668 | 0 |
+| [K35][k35] | 整模 | 1 × 2 × 2 × 5 × 192 | 关 | 183,615 / 393,216 | 1.261139 | 0 |
+| [K54][k54] | 整模 | 1 × 2 × 2 × 3 × 128 | 关 | 38,112 / 122,880 | 1.156707 | 0 |
+| [K56][k56] | 整模 | 1 × 2 × 2 × 3 × 64 | 关 | 38,399 / 122,880 | 403.4002 | 0 |
+| [K17][k17] | 候选 | 1 × 2 × 2 × 8 × 144 | 关 | 523,278 / 1,179,648 | 1.534657 | 0 |
+| [K19][k19] | 候选 | 1 × 2 × 2 × 8 × 144 | 关 | 524,268 / 1,179,648 | 173.3690 | 0 |
+| [K37][k37] | 候选 | 1 × 2 × 2 × 5 × 192 | 关 | 184,317 / 393,216 | 173.0390 | 0 |
+| [K50][k50] | 候选 | 1 × 2 × 2 × 3 × 128 | 关 | 35,264 / 122,880 | 0.464689 | 0 |
 
 ## 两种可独立复现的错误
 
@@ -94,26 +95,44 @@ python timm_models.py --accuracy --inference --float32 --backend inductor --npu-
 
 ## 独立复现
 
-进入[复现脚本目录][repro]，加载 CANN 和测试环境后运行以下命令。
-设备模式使用逻辑设备 0，执行前核对卡占用，设置 `ASCEND_RT_VISIBLE_DEVICES`。
-生成的 9 个脚本各自固定一个上表中的失败配置，无需模型或权重。
+每个脚本都包含完整的 Triton 函数、失败配置、随机输入和 eager 参考计算。
+只下载一个文件就能复现对应的 kernel，无需生成脚本、模型权重或输入快照。
 函数语法树、编译签名和对齐属性均已与整模生成代码逐项核对。
 
+以 K35 为例，在加载 CANN 和测试环境后，从 [kernels 目录][kernels] 运行以下命令。
+设备模式使用逻辑设备 0。示例指定物理 0 卡，运行前请核对占用。
+
 ```bash
-out=$(mktemp -d)
-python make_repros.py --output-dir "$out"
-for kernel in "$out"/k*.py; do
-    TRITON_INTERPRET=1 python "$kernel"
-    python "$kernel"
+TRITON_INTERPRET=1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python k35.py
+ASCEND_RT_VISIBLE_DEVICES=0 python k35.py
+```
+
+在同一目录中依次运行全部 9 个用例。
+
+```bash
+for kernel in k*.py; do
+    TRITON_INTERPRET=1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python "$kernel"
+    ASCEND_RT_VISIBLE_DEVICES=0 python "$kernel"
 done
 ```
 
-脚本默认使用固定随机输入。解释器输出应为 `mode=interpreter`、`bad=0`、`max_abs=0.0`，
-设备端均能看到 `bad>0`。输出的 `npu_multibuffer` 记录对应设备编译配置。
+脚本默认使用种子 1337 的随机输入，超差数会与上表的实际输入结果不同。
+例如 K35 在 A5 上有 181,378 / 393,216 个元素超差。解释器输出为 `mode=interpreter`、`bad=0`、`max_abs=0.0`。
+输出的 `npu_multibuffer` 记录对应设备编译配置。
 如有单次调用的 `(before, after)` 快照，可用 `--snapshot` 传入，参考值从输入独立计算。
 
-`python k13_multibuffer.py --address` 检查通道地址，
+另有 3 个定界脚本位于[上一级目录][repro]。`python k13_multibuffer.py --address` 检查通道地址，
 `python k31_mask.py` 使用 5 × 64 候选子块检查掩码错误，
 `python patch_mask.py` 运行纯重排最小用例。
 
 [repro]: https://github.com/limbochao/torch-learn/tree/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228
+[kernels]: https://github.com/limbochao/torch-learn/tree/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels
+[k13]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k13.py
+[k31]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k31.py
+[k35]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k35.py
+[k54]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k54.py
+[k56]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k56.py
+[k17]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k17.py
+[k19]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k19.py
+[k37]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k37.py
+[k50]: https://github.com/limbochao/torch-learn/blob/main/scripts/repro/cicd/mobilevit_s_dynamic_20261228/kernels/k50.py
