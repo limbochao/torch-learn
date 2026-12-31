@@ -57,6 +57,13 @@ title: 问题定位日志
 </article>
 
 <article class="tl-feature tl-card-accent-rose" markdown="1">
+
+### [A5 上 cumprod 反向计算中的 UB 未对齐与静默精度错误](codegen/cumprod-backward-a5-cumsum-alignment.html)
+
+独立复现两种分块的设备异常与精度错误，核对 BiShengIR 展平前后的行距，区分版本回归和候选编译失败。
+</article>
+
+<article class="tl-feature tl-card-accent-rose" markdown="1">
 <div class="tl-meta">
   <span class="tl-badge">Codegen</span>
   <span class="tl-badge">Welford</span>
